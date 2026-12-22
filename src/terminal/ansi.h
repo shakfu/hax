@@ -28,6 +28,10 @@ extern "C" {
 #define ANSI_UNDERLINE     ANSI_CSI "4m"
 #define ANSI_UNDERLINE_OFF ANSI_CSI "24m"
 
+/* OSC 8: the opener takes a URI followed by ANSI_STRING_TERMINATOR; an empty URI ends the link. */
+#define ANSI_HYPERLINK_OPEN ANSI_ESC "]8;;"
+#define ANSI_HYPERLINK_END  ANSI_HYPERLINK_OPEN ANSI_STRING_TERMINATOR
+
 /* Production rendering should normally use semantic theme roles instead of raw palette colors. */
 #define ANSI_RED            ANSI_CSI "31m"
 #define ANSI_GREEN          ANSI_CSI "32m"
@@ -52,6 +56,11 @@ extern "C" {
  * it; tty restoration must emit END in case output was interrupted mid-frame. */
 #define ANSI_SYNC_BEGIN ANSI_CSI "?2026h"
 #define ANSI_SYNC_END   ANSI_CSI "?2026l"
+
+/* DEC mode 1004 makes the terminal send CSI I on focus gain and CSI O on loss; tty restoration
+ * must always emit DISABLE. */
+#define ANSI_FOCUS_REPORTING_ENABLE  ANSI_CSI "?1004h"
+#define ANSI_FOCUS_REPORTING_DISABLE ANSI_CSI "?1004l"
 
 /* DECTCEM cursor visibility; tty restoration must always emit SHOW. */
 #define ANSI_CURSOR_HIDE ANSI_CSI "?25l"

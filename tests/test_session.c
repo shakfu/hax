@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 
 #include "harness.h"
-#include "provider.h"
+#include "item.h"
 #include "session.h"
 #include "xalloc.h"
 #include "system/fs.h"
@@ -46,6 +46,7 @@ static int turn_usage_equal(const struct turn_usage *a, const struct turn_usage 
            a->cost_cache_write == b->cost_cache_write && a->cost_output == b->cost_output &&
            a->cost_total == b->cost_total && a->cost_estimated == b->cost_estimated &&
            a->uncached_input_tokens == b->uncached_input_tokens &&
+           a->context_limit == b->context_limit &&
            nullable_strings_equal(a->provenance.provider_label, b->provenance.provider_label) &&
            nullable_strings_equal(a->provenance.model_label, b->provenance.model_label) &&
            nullable_strings_equal(a->provenance.effort, b->provenance.effort) &&
@@ -118,6 +119,7 @@ static struct turn_usage ESTIMATED_USAGE = {
     .cost_output = 0.084,
     .cost_total = 0.188,
     .cost_estimated = 1,
+    .context_limit = 262144,
     .provenance = {.provider_label = (char *)"llama.cpp",
                    .model_label = (char *)"qwen3-30b-a3b",
                    .effort = (char *)"high",
@@ -140,6 +142,7 @@ static struct turn_usage EXACT_USAGE = {
     .cost_output = -1,
     .cost_total = 0.0012,
     .cost_estimated = 0,
+    .context_limit = -1,
 };
 
 static struct item_image IMAGES[] = {
@@ -599,7 +602,9 @@ static void test_log_id_follows_conversation(void)
     char *path = xstrdup(session_log_path(log));
     EXPECT(strlen(first_id) == 36);
 
-    session_log_begin(log);
+    EXPECT(session_log_resume_hint(log) == NULL);
+    struct item prompt = {.kind = ITEM_USER_MESSAGE, .text = (char *)"hi"};
+    session_log_append(log, &prompt, 1);
     EXPECT_STR_EQ(session_log_resume_hint(log), first_id);
     session_log_reset(log);
     EXPECT(strcmp(session_log_id(log), first_id) != 0);
@@ -613,40 +618,6 @@ static void test_log_id_follows_conversation(void)
     }
     free(path);
     free(first_id);
-}
-
-static void test_log_begin_materializes_before_any_item(void)
-{
-    use_fresh_session_state();
-    struct session_log *log = session_log_open("pa", "ma", NULL, NULL, NULL);
-    EXPECT(log != NULL);
-    char *path = xstrdup(session_log_path(log));
-
-    EXPECT(session_log_resume_hint(log) == NULL);
-    session_log_begin(log);
-    EXPECT(session_log_materialized(log) != 0);
-    EXPECT(session_log_resume_hint(log) != NULL);
-    struct session_meta meta;
-    EXPECT(session_read_meta(path, &meta) == 0);
-    EXPECT_STR_EQ(meta.provider, "pa");
-    EXPECT_STR_EQ(meta.id, session_log_resume_hint(log));
-    session_meta_free(&meta);
-
-    /* A second begin and the first append must not restate the header. */
-    struct item turn[] = {{.kind = ITEM_TURN_BOUNDARY},
-                          {.kind = ITEM_USER_MESSAGE, .text = (char *)"hi"}};
-    session_log_begin(log);
-    session_log_append(log, turn, 2);
-    session_log_close(log);
-
-    struct item *items;
-    size_t count;
-    EXPECT(session_load(path, &items, &count, &meta) == 0);
-    EXPECT(count == 2);
-    free_items(items, count);
-    session_meta_free(&meta);
-    free(path);
-    session_log_begin(NULL);
 }
 
 static struct item UNDO_CONVERSATION[] = {
@@ -1161,7 +1132,6 @@ int main(void)
     test_load_trims_dangling_tool_call();
     test_log_materialization();
     test_log_id_follows_conversation();
-    test_log_begin_materializes_before_any_item();
     test_undo_record_retires_and_reappends();
     test_undo_record_can_retire_everything();
     test_label_follows_undo_of_everything();

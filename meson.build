@@ -1,10 +1,12 @@
 project('hax', 'c',
-    version: '0.7.0',
+    version: '0.8.0',
     license: 'MIT',
     default_options: [
         'c_std=c11',
         'warning_level=3',
         'buildtype=debugoptimized',
+        # Releases ship one static binary; the development presets select shared.
+        'default_library=static',
     ],
 )
 
@@ -34,7 +36,8 @@ add_project_arguments(
 
 # include_type system turns the dependencies' -I flags into -isystem, so clang-tidy doesn't report
 # findings inside third-party headers (Homebrew installs them outside the default include path).
-libcurl = dependency('libcurl', include_type: 'system')
+# >=7.66.0 for curl_multi_poll.
+libcurl = dependency('libcurl', version: '>=7.66.0', include_type: 'system')
 # >=2.13 for json_object_update_recursive.
 jansson = dependency('jansson', version: '>=2.13', include_type: 'system')
 threads = dependency('threads')
@@ -95,6 +98,8 @@ sources = files(
     'src/file_mention.c',
     'src/hax_embed.c',
     'src/history.c',
+    'src/item.c',
+    'src/md_cli.c',
     'src/model_meta.c',
     'src/model_sort.c',
     'src/oneshot.c',
@@ -115,6 +120,7 @@ sources = files(
     'src/commands/login.c',
     'src/commands/session_cmd.c',
     'src/commands/tasks.c',
+    'src/commands/usage.c',
 
     'src/providers/anthropic_body.c',
     'src/providers/anthropic_events.c',
@@ -146,9 +152,11 @@ sources = files(
     'src/render/disp.c',
     'src/render/footer.c',
     'src/render/markdown.c',
+    'src/render/markdown_link.c',
     'src/render/markdown_scan.c',
     'src/render/markdown_table.c',
     'src/render/markdown_wrap.c',
+    'src/render/md_print.c',
     'src/render/progress.c',
     'src/render/render_ctx.c',
     'src/render/spinner.c',
@@ -171,12 +179,14 @@ sources = files(
 
     'src/terminal/clipboard.c',
     'src/terminal/escape.c',
+    'src/terminal/focus.c',
     'src/terminal/herdr.c',
     'src/terminal/input.c',
     'src/terminal/input_core.c',
     'src/terminal/interrupt.c',
     'src/terminal/live_region.c',
     'src/terminal/notify.c',
+    'src/terminal/pager.c',
     'src/terminal/picker.c',
     'src/terminal/picker_core.c',
     'src/terminal/sgr.c',
@@ -225,28 +235,42 @@ sources = files(
     'src/transport/sse.c',
 )
 
-# One archive shared by the executable and every test. Static-archive linking is lazy: each
-# consumer pulls only the objects it transitively references, so tests get exactly the closure
-# they need without hand-listing sources. Named apart from the `hax` executable so
+# FreeBSD defines `environ` in each executable's startup code, so a shared library that reads it
+# links only with undefined symbols allowed.
+environ_lib_options = host_machine.system() == 'freebsd' ? ['b_lundef=false'] : []
+
+# libhax links these objects whole, which needs an archive whatever default_library says.
+shared = get_option('default_library') != 'static' and not get_option('embed')
+
+# An internal library without a stable interface, so a shared one installs into a directory of
+# its own, which `hax` finds through its rpath.
+hax_lib_dir = get_option('libdir') / 'hax'
+
+# One library for the executable and every test, named apart from the `hax` executable so
 # `meson compile -C build hax` stays unambiguous.
-hax_lib = static_library('hax_lib',
+hax_lib = build_target('hax_lib',
     sources,
     version_h,
+    target_type: shared ? 'shared_library' : 'static_library',
     dependencies: [libcurl, jansson, threads, libm],
+    override_options: environ_lib_options,
+    install: shared,
+    install_dir: hax_lib_dir,
 )
 
-# Consumers need the link against `hax_lib` and, for their own translation units (`main.c`, each
-# test), the compile flags of libcurl, jansson, and threads, which `link_with` alone doesn't carry.
-# Only the compile side comes through partial_dependency(): the static library already propagates
-# its link dependencies, and adding them again makes every link warn about duplicate libraries.
-hax_dep = declare_dependency(
-    link_with: hax_lib,
-    dependencies: [
+# Consumers' own sources (`main.c`, each test) need the dependencies' compile flags, which
+# `link_with` doesn't carry. A static library already propagates the link flags, and repeating
+# them makes every link warn about duplicate libraries; a shared one propagates none.
+if not shared
+    hax_lib_deps = [
         libcurl.partial_dependency(compile_args: true, includes: true),
         jansson.partial_dependency(compile_args: true, includes: true),
         threads.partial_dependency(compile_args: true, includes: true),
-    ],
-)
+    ]
+else
+    hax_lib_deps = [libcurl, jansson, threads, libm]
+endif
+hax_dep = declare_dependency(link_with: hax_lib, dependencies: hax_lib_deps)
 
 # Bindings in other languages load hax through a shared library rather than
 # linking the archive. It is opt-in because it doubles the link work for a
@@ -276,6 +300,7 @@ hax_exe = executable('hax',
     'src/main.c',
     dependencies: [hax_dep],
     install: true,
+    install_rpath: shared ? get_option('prefix') / hax_lib_dir : '',
 )
 
 # The ACP host example is C++. Building it wherever a C++ compiler exists keeps it from rotting

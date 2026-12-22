@@ -13,6 +13,7 @@
 #include "config.h"
 #include "diag.h"
 #include "hax_embed.h"
+#include "item.h"
 #include "provider.h"
 #include "tool.h"
 #include "system/cancel.h"

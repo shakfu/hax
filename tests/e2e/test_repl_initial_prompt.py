@@ -6,7 +6,6 @@ import subprocess
 
 import harness
 
-
 # One reply per user turn; the first run sends two.
 SCRIPT = """
     text Hello from mock
@@ -28,6 +27,7 @@ def run_repl(args: list[str], stdin: str) -> harness.Result:
         capture_output=True,
         encoding="utf-8",
         timeout=30,
+        check=False,
     )
     return harness.Result(proc, workdir)
 
@@ -41,8 +41,11 @@ def user_messages(result: harness.Result) -> list[str]:
 result = run_repl(["do", "it"], "second\n")
 harness.expect(result.returncode == 0, "exit status is 0", result)
 harness.expect("Hello from mock" in result.stdout, "the first turn runs unprompted", result)
-harness.expect(user_messages(result) == ["do it", "second"],
-               "joined words are the first message and stdin the next", result)
+harness.expect(
+    user_messages(result) == ["do it", "second"],
+    "joined words are the first message and stdin the next",
+    result,
+)
 
 result = run_repl([], "")
 harness.expect(result.returncode == 0, "exit status is 0", result)

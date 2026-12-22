@@ -6,6 +6,7 @@
 #include "diag.h"
 #include "harness.h"
 #include "hax_embed.h"
+#include "item.h"
 #include "provider.h"
 
 static int diag_calls;

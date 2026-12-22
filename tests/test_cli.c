@@ -5,13 +5,15 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 #include "cli.h"
 #include "config.h"
 #include "harness.h"
+#include "item.h"
+#include "late_writer.h"
 #include "output.h"
-#include "provider.h"
 #include "session.h"
 #include "xalloc.h"
 #include "system/locale.h"
@@ -44,7 +46,7 @@ static void test_parse_selection_and_prompt_arguments(void)
     EXPECT_STR_EQ(options.selection.preset, "review");
 
     char *prompt = NULL;
-    EXPECT(cli_read_prompt(&options, argc, argv, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, argc, argv, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "hello world");
     free(prompt);
 }
@@ -111,7 +113,7 @@ static void test_parse_leading_preset(void)
     EXPECT(cli_parse(6, oneshot, &options) == CLI_PARSE_OK);
     EXPECT_STR_EQ(options.selection.preset, "review");
     char *prompt = NULL;
-    EXPECT(cli_read_prompt(&options, 6, oneshot, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 6, oneshot, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "fix the tests");
     free(prompt);
 
@@ -119,14 +121,14 @@ static void test_parse_leading_preset(void)
     char *after_print[] = {"hax", "-p", "review", "fix", NULL};
     EXPECT(cli_parse(4, after_print, &options) == CLI_PARSE_OK);
     EXPECT(options.selection.preset == NULL);
-    EXPECT(cli_read_prompt(&options, 4, after_print, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 4, after_print, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "review fix");
     free(prompt);
 
     char *after_flag[] = {"hax", "-c", "review", NULL};
     EXPECT(cli_parse(3, after_flag, &options) == CLI_PARSE_OK);
     EXPECT(options.selection.preset == NULL);
-    EXPECT(cli_read_prompt(&options, 3, after_flag, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 3, after_flag, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "review");
     free(prompt);
 
@@ -136,14 +138,14 @@ static void test_parse_leading_preset(void)
     char *unknown[] = {"hax", "reviw", NULL};
     EXPECT(cli_parse(2, unknown, &options) == CLI_PARSE_OK);
     EXPECT(options.selection.preset == NULL);
-    EXPECT(cli_read_prompt(&options, 2, unknown, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 2, unknown, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "reviw");
     free(prompt);
 
     char *preset_and_prompt[] = {"hax", "review", "fix", "it", NULL};
     EXPECT(cli_parse(4, preset_and_prompt, &options) == CLI_PARSE_OK);
     EXPECT_STR_EQ(options.selection.preset, "review");
-    EXPECT(cli_read_prompt(&options, 4, preset_and_prompt, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 4, preset_and_prompt, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "fix it");
     free(prompt);
 
@@ -151,7 +153,7 @@ static void test_parse_leading_preset(void)
     char *trailing_print[] = {"hax", "fix", "the", "tests", "-p", NULL};
     EXPECT(cli_parse(5, trailing_print, &options) == CLI_PARSE_OK);
     EXPECT(options.selection.preset == NULL);
-    EXPECT(cli_read_prompt(&options, 5, trailing_print, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 5, trailing_print, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "fix the tests");
     free(prompt);
 
@@ -174,6 +176,74 @@ static void test_parse_json_implies_print(void)
     char *plain_oneshot[] = {"hax", "-p", "hi", NULL};
     EXPECT(cli_parse(3, plain_oneshot, &options) == CLI_PARSE_OK);
     EXPECT(options.agent_options.json == 0);
+}
+
+static void test_parse_usage_takes_only_provider_selection(void)
+{
+    struct cli_options options;
+    char *alone[] = {"hax", "--usage", NULL};
+    EXPECT(cli_parse(2, alone, &options) == CLI_PARSE_OK);
+    EXPECT(options.usage == 1);
+
+    char *with_provider[] = {"hax", "--usage", "--provider=codex", NULL};
+    EXPECT(cli_parse(3, with_provider, &options) == CLI_PARSE_OK);
+    EXPECT(options.usage == 1);
+    EXPECT_STR_EQ(options.selection.provider, "codex");
+
+    char *with_preset[] = {"hax", "--preset=review", "--usage", NULL};
+    EXPECT(cli_parse(3, with_preset, &options) == CLI_PARSE_OK);
+    EXPECT_STR_EQ(options.selection.preset, "review");
+
+    char *with_model[] = {"hax", "--usage", "--model=m", NULL};
+    EXPECT(cli_parse(3, with_model, &options) == CLI_PARSE_ERROR);
+    char *with_print[] = {"hax", "--usage", "-p", "hi", NULL};
+    EXPECT(cli_parse(4, with_print, &options) == CLI_PARSE_ERROR);
+    char *with_continue[] = {"hax", "--usage", "--continue", NULL};
+    EXPECT(cli_parse(3, with_continue, &options) == CLI_PARSE_ERROR);
+    char *with_prompt[] = {"hax", "--usage", "hi", NULL};
+    EXPECT(cli_parse(3, with_prompt, &options) == CLI_PARSE_ERROR);
+}
+
+static void test_parse_md_takes_one_file_and_no_other_option(void)
+{
+    EXPECT(config_load("{\"presets\": {\"notes\": {\"provider\": \"test\"}}}") == 0);
+    struct cli_options options;
+
+    char *from_stdin[] = {"hax", "--md", NULL};
+    EXPECT(cli_parse(2, from_stdin, &options) == CLI_PARSE_OK);
+    EXPECT(options.md == CLI_MD_AUTO);
+    EXPECT(options.md_path == NULL);
+
+    char *auto_mode[] = {"hax", "--md=auto", NULL};
+    EXPECT(cli_parse(2, auto_mode, &options) == CLI_PARSE_OK);
+    EXPECT(options.md == CLI_MD_AUTO);
+    char *always[] = {"hax", "--md=always", "README.md", NULL};
+    EXPECT(cli_parse(3, always, &options) == CLI_PARSE_OK);
+    EXPECT(options.md == CLI_MD_ALWAYS);
+    EXPECT_STR_EQ(options.md_path, "README.md");
+    char *unknown_mode[] = {"hax", "--md=never", NULL};
+    EXPECT(cli_parse(2, unknown_mode, &options) == CLI_PARSE_ERROR);
+
+    char *from_file[] = {"hax", "--md", "README.md", NULL};
+    EXPECT(cli_parse(3, from_file, &options) == CLI_PARSE_OK);
+    EXPECT_STR_EQ(options.md_path, "README.md");
+
+    /* With --md the first word is the file, even one named like a preset. */
+    char *preset_name[] = {"hax", "notes", "--md", NULL};
+    EXPECT(cli_parse(3, preset_name, &options) == CLI_PARSE_OK);
+    EXPECT_STR_EQ(options.md_path, "notes");
+    EXPECT(options.selection.preset == NULL);
+
+    char *two_files[] = {"hax", "--md", "a.md", "b.md", NULL};
+    EXPECT(cli_parse(4, two_files, &options) == CLI_PARSE_ERROR);
+    char *preset_and_file[] = {"hax", "notes", "--md", "a.md", NULL};
+    EXPECT(cli_parse(4, preset_and_file, &options) == CLI_PARSE_ERROR);
+    char *with_print[] = {"hax", "--md", "-p", NULL};
+    EXPECT(cli_parse(3, with_print, &options) == CLI_PARSE_ERROR);
+    char *with_preset[] = {"hax", "--md", "--preset=notes", NULL};
+    EXPECT(cli_parse(3, with_preset, &options) == CLI_PARSE_ERROR);
+    char *with_usage[] = {"hax", "--md", "--usage", NULL};
+    EXPECT(cli_parse(3, with_usage, &options) == CLI_PARSE_ERROR);
 }
 
 struct flag_call {
@@ -229,33 +299,124 @@ static void test_help_wraps_to_display_width(void)
     free(out);
 }
 
-static FILE *prompt_stream(const char *text)
+/* Return a descriptor reading `text` from an unlinked temporary file. */
+static int prompt_input(const char *text)
 {
     FILE *stream = tmpfile();
     EXPECT(stream != NULL);
     EXPECT(fwrite(text, 1, strlen(text), stream) == strlen(text));
-    EXPECT(fseek(stream, 0, SEEK_SET) == 0);
-    return stream;
+    EXPECT(fflush(stream) == 0);
+    int input = dup(fileno(stream));
+    fclose(stream);
+    EXPECT(input >= 0 && lseek(input, 0, SEEK_SET) == 0);
+    return input;
 }
 
-static void test_read_prompt_from_stream(void)
+static void test_read_prompt_from_input(void)
 {
     char *argv[] = {"hax", "--print", NULL};
     struct cli_options options;
     EXPECT(cli_parse(2, argv, &options) == CLI_PARSE_OK);
 
-    FILE *stream = prompt_stream("first\nsecond\r\n");
+    int input = prompt_input("first\nsecond\r\n");
     char *prompt = NULL;
-    EXPECT(cli_read_prompt(&options, 2, argv, stream, 0, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 2, argv, input, 0, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "first\nsecond");
     free(prompt);
-    fclose(stream);
+    close(input);
 
-    stream = prompt_stream("\nfirst\n\n");
-    EXPECT(cli_read_prompt(&options, 2, argv, stream, 0, &prompt) == 0);
+    input = prompt_input("\nfirst\n\n");
+    EXPECT(cli_read_prompt(&options, 2, argv, input, 0, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "first");
     free(prompt);
-    fclose(stream);
+    close(input);
+}
+
+static void test_read_prompt_appends_input_to_arguments(void)
+{
+    char *argv[] = {"hax", "--print", "review", "this", NULL};
+    struct cli_options options;
+    EXPECT(cli_parse(4, argv, &options) == CLI_PARSE_OK);
+
+    int input = prompt_input("\n  indented\nline\n\n");
+    char *prompt = NULL;
+    EXPECT(cli_read_prompt(&options, 4, argv, input, 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "review this\n\n<stdin>\n  indented\nline\n</stdin>");
+    free(prompt);
+    close(input);
+
+    input = prompt_input(" \n");
+    EXPECT(cli_read_prompt(&options, 4, argv, input, 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "review this");
+    free(prompt);
+    close(input);
+
+    char *blank_argv[] = {"hax", "--print", " ", NULL};
+    EXPECT(cli_parse(3, blank_argv, &options) == CLI_PARSE_OK);
+    input = prompt_input("piped alone");
+    EXPECT(cli_read_prompt(&options, 3, blank_argv, input, 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "piped alone");
+    free(prompt);
+    close(input);
+}
+
+/* A shell pipe is waited for past the grace period, however late its producer writes. */
+static void test_read_prompt_waits_for_slow_pipe(void)
+{
+    char *argv[] = {"hax", "--print", "summarize", NULL};
+    struct cli_options options;
+    EXPECT(cli_parse(3, argv, &options) == CLI_PARSE_OK);
+
+    pid_t writer;
+    int input = late_writer_pipe("", "late", &writer);
+    char *prompt = NULL;
+    EXPECT(cli_read_prompt(&options, 3, argv, input, 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "summarize\n\n<stdin>\nlate\n</stdin>");
+    free(prompt);
+    close(input);
+    late_writer_wait(writer);
+}
+
+/* A socket left open by a spawning parent must not hold a run that already has its prompt. */
+static void test_read_prompt_skips_idle_socket(void)
+{
+    char *argv[] = {"hax", "--print", "summarize", NULL};
+    struct cli_options options;
+    EXPECT(cli_parse(3, argv, &options) == CLI_PARSE_OK);
+
+    int idle[2];
+    EXPECT(socketpair(AF_UNIX, SOCK_STREAM, 0, idle) == 0);
+    char *prompt = NULL;
+    EXPECT(cli_read_prompt(&options, 3, argv, idle[0], 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "summarize");
+    free(prompt);
+    close(idle[0]);
+    close(idle[1]);
+
+    int ready[2];
+    EXPECT(socketpair(AF_UNIX, SOCK_STREAM, 0, ready) == 0);
+    EXPECT(write(ready[1], "context", 7) == 7);
+    close(ready[1]);
+    EXPECT(cli_read_prompt(&options, 3, argv, ready[0], 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "summarize\n\n<stdin>\ncontext\n</stdin>");
+    free(prompt);
+    close(ready[0]);
+}
+
+/* A write-only stdin cannot carry input, so it must not fail a run that has its prompt. */
+static void test_read_prompt_skips_write_only_input(void)
+{
+    char *argv[] = {"hax", "--print", "summarize", NULL};
+    struct cli_options options;
+    EXPECT(cli_parse(3, argv, &options) == CLI_PARSE_OK);
+
+    int input = open("/dev/null", O_WRONLY);
+    EXPECT(input >= 0);
+    char *prompt = NULL;
+    EXPECT(cli_read_prompt(&options, 3, argv, input, 0, 0, &prompt) == 0);
+    EXPECT_STR_EQ(prompt, "summarize");
+    free(prompt);
+    close(input);
 }
 
 static void test_read_prompt_rejects_missing_or_empty_input(void)
@@ -265,17 +426,17 @@ static void test_read_prompt_rejects_missing_or_empty_input(void)
     EXPECT(cli_parse(2, argv, &options) == CLI_PARSE_OK);
 
     char *prompt = NULL;
-    EXPECT(cli_read_prompt(&options, 2, argv, stdin, 1, &prompt) == -1);
+    EXPECT(cli_read_prompt(&options, 2, argv, STDIN_FILENO, 1, 0, &prompt) == -1);
     EXPECT(prompt == NULL);
 
-    FILE *stream = prompt_stream("\n");
-    EXPECT(cli_read_prompt(&options, 2, argv, stream, 0, &prompt) == -1);
+    int input = prompt_input("\n");
+    EXPECT(cli_read_prompt(&options, 2, argv, input, 0, 0, &prompt) == -1);
     EXPECT(prompt == NULL);
-    fclose(stream);
+    close(input);
 
     char *blank_argv[] = {"hax", "--print", " ", "\n", NULL};
     EXPECT(cli_parse(4, blank_argv, &options) == CLI_PARSE_OK);
-    EXPECT(cli_read_prompt(&options, 4, blank_argv, stdin, 1, &prompt) == -1);
+    EXPECT(cli_read_prompt(&options, 4, blank_argv, STDIN_FILENO, 1, 0, &prompt) == -1);
     EXPECT(prompt == NULL);
 }
 
@@ -287,13 +448,13 @@ static void test_read_prompt_promptless_resume_continues(void)
     EXPECT(cli_parse(3, argv, &options) == CLI_PARSE_OK);
 
     char *prompt = NULL;
-    EXPECT(cli_read_prompt(&options, 3, argv, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 3, argv, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT(prompt == NULL);
 
-    FILE *stream = prompt_stream("\n");
-    EXPECT(cli_read_prompt(&options, 3, argv, stream, 0, &prompt) == 0);
+    int input = prompt_input("\n");
+    EXPECT(cli_read_prompt(&options, 3, argv, input, 0, 0, &prompt) == 0);
     EXPECT(prompt == NULL);
-    fclose(stream);
+    close(input);
 }
 
 /* Without -p, positional words become the REPL's first message; stdin stays the REPL's input. */
@@ -305,30 +466,30 @@ static void test_interactive_prompt_from_arguments(void)
     EXPECT(options.one_shot == 0);
     EXPECT_STR_EQ(options.selection.model, "m");
 
-    FILE *stream = prompt_stream("from stdin\n");
+    int input = prompt_input("from stdin\n");
     char *prompt = NULL;
-    EXPECT(cli_read_prompt(&options, 4, argv, stream, 0, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 4, argv, input, 0, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "fix the tests");
     free(prompt);
-    EXPECT(ftell(stream) == 0);
+    EXPECT(lseek(input, 0, SEEK_CUR) == 0);
 
     /* No positional words leaves the REPL unseeded, even with piped stdin. */
     char *bare[] = {"hax", NULL};
     EXPECT(cli_parse(1, bare, &options) == CLI_PARSE_OK);
-    EXPECT(cli_read_prompt(&options, 1, bare, stream, 0, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 1, bare, input, 0, 0, &prompt) == 0);
     EXPECT(prompt == NULL);
-    EXPECT(ftell(stream) == 0);
+    EXPECT(lseek(input, 0, SEEK_CUR) == 0);
 
     char *empty[] = {"hax", "", NULL};
     EXPECT(cli_parse(2, empty, &options) == CLI_PARSE_OK);
-    EXPECT(cli_read_prompt(&options, 2, empty, stream, 0, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 2, empty, input, 0, 0, &prompt) == 0);
     EXPECT(prompt == NULL);
-    fclose(stream);
+    close(input);
 
     char *resumed[] = {"hax", "--resume=abc123", "go", "on", NULL};
     EXPECT(cli_parse(4, resumed, &options) == CLI_PARSE_OK);
     EXPECT(options.resume_mode == CLI_RESUME_SELECT);
-    EXPECT(cli_read_prompt(&options, 4, resumed, stdin, 1, &prompt) == 0);
+    EXPECT(cli_read_prompt(&options, 4, resumed, STDIN_FILENO, 1, 0, &prompt) == 0);
     EXPECT_STR_EQ(prompt, "go on");
     free(prompt);
 }
@@ -435,9 +596,15 @@ int main(void)
     test_parse_rejects_missing_values();
     test_parse_leading_preset();
     test_parse_json_implies_print();
+    test_parse_usage_takes_only_provider_selection();
+    test_parse_md_takes_one_file_and_no_other_option();
     test_parse_version_prints_and_exits();
     test_help_wraps_to_display_width();
-    test_read_prompt_from_stream();
+    test_read_prompt_from_input();
+    test_read_prompt_appends_input_to_arguments();
+    test_read_prompt_waits_for_slow_pipe();
+    test_read_prompt_skips_idle_socket();
+    test_read_prompt_skips_write_only_input();
     test_read_prompt_rejects_missing_or_empty_input();
     test_read_prompt_promptless_resume_continues();
     test_interactive_prompt_from_arguments();

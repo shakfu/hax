@@ -57,6 +57,8 @@ struct tool_param {
     const char *name;
     const char *type;
     const char *item_type;
+    const struct tool_param *item_params;
+    size_t n_item_params;
     const char *description;
     int required;
     long minimum;

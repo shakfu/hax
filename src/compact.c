@@ -10,6 +10,7 @@
 #include "agent_usage.h"
 #include "compact_text.h"
 #include "config.h"
+#include "item.h"
 #include "model_meta.h"
 #include "provider.h"
 #include "session.h"
@@ -402,6 +403,12 @@ static void append_attempt_usage(const struct compact_params *params, const stru
                                         ITEM_ORIGIN_COMPACTION);
 }
 
+static int hooks_tick(void *user)
+{
+    const struct compact_hooks *hooks = user;
+    return hooks->poll && hooks->poll(hooks->user) != AGENT_SIGNAL_NONE;
+}
+
 void compact_run(const struct compact_params *params, struct compact_result *result)
 {
     memset(result, 0, sizeof(*result));
@@ -418,11 +425,17 @@ void compact_run(const struct compact_params *params, struct compact_result *res
         return;
     }
 
+    /* A compaction right after resuming can precede the model probe. The effort resync below
+     * waits for it without a cancel hook, so wait here first, where the poll hook can end it. */
+    struct compact_hooks hooks = params->hooks;
+    model_meta_wait_ms(params->provider, MODEL_META_WAIT_MS, hooks_tick, &hooks);
+    if (hooks_tick(&hooks)) {
+        result->outcome = COMPACT_CANCELLED;
+        return;
+    }
+
     /* A resumed session may compact before its first ordinary turn, so resolve effort here too. */
-    if (agent_session_resync_effort(params->session, params->provider, NULL))
-        session_log_set_meta(params->session_log, agent_provider_log_name(params->provider),
-                             params->session->model, params->session->model_label,
-                             params->session->effort, config_str("preset"));
+    agent_session_resync_effort(params->session, params->provider, params->session_log, NULL);
 
     struct agent_stream stream;
     agent_stream_init(&stream);

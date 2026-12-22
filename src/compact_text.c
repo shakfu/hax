@@ -7,7 +7,7 @@
 #include <string.h>
 
 #include "buf.h"
-#include "provider.h"
+#include "item.h"
 #include "xalloc.h"
 #include "tools/output_cap.h"
 

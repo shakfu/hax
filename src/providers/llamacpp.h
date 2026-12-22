@@ -27,6 +27,10 @@ void llamacpp_prepare_availability(const struct provider_def *def,
 /* Single-model metadata from llama-server's /props endpoint. */
 int llamacpp_probe_model(struct provider *provider, const char *model, struct model_probe *probe);
 
+/* Fill initialized `info` from a /props response: context size, image input, and effort levels.
+ * The levels are known, possibly empty, whenever the response parses. */
+void llamacpp_parse_props(const char *body, const char *model, struct model_info *info);
+
 /* Decision derived from a /v1/models response. A classic single-model server reports what it
  * serves, so an unavailable configured model is substituted. A router catalog (entries carrying a
  * status object) lists every known model rather than what is running, so an absent configured
@@ -52,8 +56,8 @@ void llamacpp_parse_model(const json_t *entry, struct model_info *info);
 /* Return an allocated warning that displays GGUF model paths as extensionless filenames. */
 char *llamacpp_model_warning(const char *configured_model, const char *served_model);
 
-/* Return an allocated display label. GGUF paths become extensionless filenames; other IDs are
- * copied unchanged. */
+/* Return an allocated display label. GGUF paths become filenames without the extension or a split
+ * model's shard suffix; other IDs are copied unchanged. */
 char *llamacpp_model_label(struct provider *provider, const char *model);
 
 /* Return an allocated /props sibling URL, adding an encoded model query when nonempty. */

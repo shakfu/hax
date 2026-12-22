@@ -10,7 +10,7 @@ import harness
 TIMEOUT_S = 20
 
 
-def run_example(script, prompt="what is in order 4417?"):
+def run_example(script: str, prompt: str = "what is in order 4417?") -> tuple[harness.Result, str]:
     home, workdir = harness.make_home()
     transcript = home / "transcript.txt"
     env = harness.mock_env(home, script, {"HAX_TRANSCRIPT": str(transcript)})
@@ -22,11 +22,12 @@ def run_example(script, prompt="what is in order 4417?"):
         capture_output=True,
         encoding="utf-8",
         timeout=TIMEOUT_S,
+        check=False,
     )
     return harness.Result(proc, workdir), transcript.read_text()
 
 
-def test_the_host_tool_answers_and_the_reply_prints():
+def test_the_host_tool_answers_and_the_reply_prints() -> None:
     result, transcript = run_example(
         """
         tool lookup_order {"order_id":"4417"}

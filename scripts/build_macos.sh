@@ -18,9 +18,9 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 1
 fi
 
-# Big Sur, the first release for Apple Silicon. The variable also reaches jansson's build, and
-# the availability error keeps hax from calling anything newer without a runtime check.
-MACOSX_DEPLOYMENT_TARGET=11.0
+# Monterey, whose system libcurl (7.77) has curl_multi_poll. The variable also reaches jansson's
+# build, and the availability error keeps hax from calling anything newer without a runtime check.
+MACOSX_DEPLOYMENT_TARGET=12.0
 export MACOSX_DEPLOYMENT_TARGET
 
 BUILD_DIR=${BUILD_DIR:-build-macos}
@@ -28,6 +28,7 @@ export BUILD_DIR
 wipe=
 [ -d "$BUILD_DIR" ] && wipe=--wipe
 
+# Pinned; see "Version pins" in docs/releasing.md.
 JANSSON_VERSION=2.15.1
 JANSSON_SHA256=0c7114dc0b2d22a670724a1f95922029d7077c19dbf79a584cb8084d2f267f2f
 
@@ -51,7 +52,7 @@ printf 'jansson %s OK\n' "$JANSSON_VERSION"
 PKG_CONFIG_PATH=$deps/prefix/lib/pkgconfig meson setup $wipe "$BUILD_DIR" --buildtype=release \
     -Dc_args=-Werror=unguarded-availability
 
-scripts/check.sh test
+scripts/check.py test
 
 bin=$BUILD_DIR/hax
 # A library from Homebrew or another prefix would be missing on users' machines.

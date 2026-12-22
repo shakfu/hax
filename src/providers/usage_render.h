@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-/* Shared rendering for /usage reports, so every provider's report aligns the same way. */
+/* Shared rendering for usage reports, so every provider's report aligns the same way. Styling
+ * applies only when stdout is a terminal. */
 
 /* Label column width shared by window and value rows. */
 #define USAGE_LABEL_WIDTH 7
@@ -35,8 +36,10 @@ void usage_window_print(const struct usage_window *window);
 __attribute__((format(printf, 2, 3))) void usage_value_print(const char *label, const char *fmt,
                                                              ...);
 
+/* Print `text` on stdout as one indented, de-emphasized row. */
+void usage_note_print(const char *text);
+
 #ifdef __cplusplus
 }
 #endif
-
 #endif /* HAX_PROVIDERS_USAGE_RENDER_H */

@@ -70,8 +70,8 @@ struct tool_def def = {.name = "lookup_order", .description = "Return the conten
 agent_session_add_tool(&session, &def);
 ```
 
-Set `schema_json` to a complete JSON Schema object when `params` cannot express it (nested
-objects, `enum`); it is then sent in their place. The session deep-copies the def, so the caller
+Set `schema_json` to a complete JSON Schema object when `params` cannot express it (`enum`,
+nested objects outside an array's elements); it is then sent in their place. The session deep-copies the def, so the caller
 keeps ownership of everything it passed. A name
 already advertised is replaced rather than added twice, which is how a host redefines a built-in.
 Raw mode advertises no tools and rejects the call.

@@ -4,6 +4,7 @@ only by a dim prompt placeholder; a hard interrupt (Esc twice) ends the user tur
 [interrupted] line above the stats line. Either way, an empty Enter continues."""
 
 import os
+from typing import Any
 
 import harness
 
@@ -11,7 +12,7 @@ import harness
 RECORD = {"HAX_NO_SESSION": "0"}
 
 
-def submit(mock_script: str, fifo: bool = False, **terminal_args) -> harness.Terminal:
+def submit(mock_script: str, fifo: bool = False, **terminal_args: Any) -> harness.Terminal:
     """Start hax on `mock_script`, with ./fifo for scripts that block on it, and submit a prompt."""
     term = harness.Terminal(mock_script, **terminal_args)
     if fifo:
@@ -57,7 +58,7 @@ def paused() -> harness.Terminal:
 
 
 def interrupt(
-    mock_script: str, ready: str, fifo: bool = False, **terminal_args
+    mock_script: str, ready: str, fifo: bool = False, **terminal_args: Any
 ) -> harness.Terminal:
     """Submit a prompt, wait for `ready` on screen, and interrupt there."""
     term = submit(mock_script, fifo, **terminal_args)
@@ -67,7 +68,7 @@ def interrupt(
     return term
 
 
-def test_soft_placeholder():
+def test_soft_placeholder() -> None:
     """The placeholder is dim, typing replaces it, and slash-command output does not hide it."""
     term = paused()
     harness.expect(
@@ -103,7 +104,7 @@ def test_soft_placeholder():
     )
 
 
-def test_soft_empty_enter_resumes():
+def test_soft_empty_enter_resumes() -> None:
     """The resumed output takes the prompt row's place, one blank row below the stats line."""
     term = paused()
     term.send("Enter")
@@ -127,7 +128,7 @@ def test_soft_empty_enter_resumes():
     )
 
 
-def test_hard_mid_text():
+def test_hard_mid_text() -> None:
     """The stream stalls after its first sentence."""
     interrupt(
         """
@@ -155,15 +156,17 @@ def test_hard_mid_text():
     )
 
 
-def test_hard_killed_tool():
+def test_hard_killed_tool() -> None:
     """A verbose tool is killed mid-run and marks its own call as well."""
+    # `exec` leaves no shell to report the kill: OpenBSD's sh prints "Terminated" when its
+    # child dies of the interrupt's SIGTERM, which is output this test does not expect.
     interrupt(
         """
         text Running a slow command.
-        tool bash {"command":"sleep 30"}
+        tool bash {"command":"exec sleep 30"}
         end-turn
         """,
-        ready="[bash] sleep 30",
+        ready="[bash] exec sleep 30",
     ).expect_screen(
         """
         ▌ hax › mock · mock-model
@@ -173,7 +176,7 @@ def test_hard_killed_tool():
 
         Running a slow command.
 
-        [bash] sleep 30
+        [bash] exec sleep 30
         › [interrupted]
 
         [interrupted]
@@ -185,7 +188,7 @@ def test_hard_killed_tool():
     )
 
 
-def test_hard_collapsed_tool():
+def test_hard_collapsed_tool() -> None:
     """A collapsed tool hides its result, so only the turn's marker shows the interrupt."""
     interrupt(
         """
@@ -212,7 +215,7 @@ def test_hard_collapsed_tool():
     )
 
 
-def test_hard_undispatched_call():
+def test_hard_undispatched_call() -> None:
     """The call streams right after the text but is never dispatched, so nothing draws it."""
     interrupt(
         """
@@ -241,7 +244,7 @@ def test_hard_undispatched_call():
     )
 
 
-def test_hard_continue_replays():
+def test_hard_continue_replays() -> None:
     """--continue replays an interrupted conversation as the live run showed it."""
     script = """
         text Partial answer before the interrupt.

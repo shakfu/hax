@@ -1,28 +1,25 @@
 /* SPDX-License-Identifier: MIT */
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "agent_core.h"
+#include "catalog.h"
+#include "effort.h"
 #include "harness.h"
+#include "item.h"
+#include "loopback.h"
+#include "model_meta.h"
+#include "probe_fixture.h"
 #include "provider.h"
 #include "session.h"
 #include "tool.h"
+#include "tool_schema.h"
 #include "turn.h"
 #include "xalloc.h"
-
-/* agent_core's static tool table requires these link-time stand-ins. */
-static char *stub_run(const char *args, struct tool_run_ctx *ctx)
-{
-    (void)args;
-    (void)ctx;
-    return xstrdup("");
-}
-
-const struct tool TOOL_READ = {.def = {.name = "read"}, .run = stub_run};
-const struct tool TOOL_EDIT = {.def = {.name = "edit"}, .run = stub_run};
-const struct tool TOOL_WRITE = {.def = {.name = "write"}, .run = stub_run};
-const struct tool TOOL_BASH = {.def = {.name = "bash"}, .run = stub_run};
+#include "system/clock.h"
 
 static void test_session_append(void)
 {
@@ -44,6 +41,50 @@ static void test_session_append(void)
     agent_session_free(&session);
 }
 
+static void test_last_response_skips_empty_messages(void)
+{
+    struct agent_session session = {0};
+    EXPECT(agent_session_last_response(&session, 0) == NULL);
+
+    agent_session_append(&session,
+                         (struct item){.kind = ITEM_ASSISTANT_MESSAGE, .text = xstrdup("first")});
+    agent_session_append(&session,
+                         (struct item){.kind = ITEM_USER_MESSAGE, .text = xstrdup("again")});
+    agent_session_append(&session,
+                         (struct item){.kind = ITEM_ASSISTANT_MESSAGE, .text = xstrdup("")});
+    EXPECT_STR_EQ(agent_session_last_response(&session, 0), "first");
+    /* Starting after it, as a later user turn does, finds none. */
+    EXPECT(agent_session_last_response(&session, 1) == NULL);
+
+    agent_session_free(&session);
+}
+
+/* An empty send after a marked stop appends CONTINUE_MARKER as a user item,
+ * but it is not a prompt: it extends the turn already counted. Counting it
+ * would inflate the history banner and offer /undo a revert point the user
+ * never typed. */
+static void test_continue_marker_is_not_a_user_turn(void)
+{
+    struct agent_session session = {0};
+    agent_session_add_user(&session, "first");
+    agent_session_add_continuation(&session);
+    agent_session_append(
+        &session, (struct item){.kind = ITEM_ASSISTANT_MESSAGE, .text = xstrdup("r1 continued")});
+    agent_session_add_user(&session, "second");
+
+    EXPECT(agent_user_turn_count(&session) == 2);
+    EXPECT_STR_EQ(agent_user_turn_text(&session, 0), "first");
+    EXPECT_STR_EQ(agent_user_turn_text(&session, 1), "second");
+
+    /* The same text typed by hand is a prompt like any other — provenance is
+     * the item's flag, not its bytes, so a user who writes "[continue]" gets a
+     * turn they can /undo back to. */
+    agent_session_add_user(&session, CONTINUE_MARKER);
+    EXPECT(agent_user_turn_count(&session) == 3);
+    EXPECT_STR_EQ(agent_user_turn_text(&session, 2), CONTINUE_MARKER);
+    agent_session_free(&session);
+}
+
 static void test_find_tool(void)
 {
     EXPECT(agent_find_tool("read") == &TOOL_READ);
@@ -52,6 +93,20 @@ static void test_find_tool(void)
     EXPECT(agent_find_tool("edit") == &TOOL_EDIT);
     EXPECT(agent_find_tool("nonexistent") == NULL);
     EXPECT(agent_find_tool("") == NULL);
+}
+
+static void test_set_tools_replaces_and_restores(void)
+{
+    static const struct tool PROBE = {.def = {.name = "probe"}};
+    static const struct tool *const TABLE[] = {&PROBE};
+
+    agent_set_tools(TABLE, 1);
+    EXPECT(agent_find_tool("probe") == &PROBE);
+    EXPECT(agent_find_tool("read") == NULL);
+
+    agent_set_tools(NULL, 0);
+    EXPECT(agent_find_tool("probe") == NULL);
+    EXPECT(agent_find_tool("read") == &TOOL_READ);
 }
 
 static char *build_test_system_prompt(int raw)
@@ -336,27 +391,111 @@ static void test_resolve_effort(void)
 
     /* a provider with no effort ladder (NULL hook, or one that reports zero
      * levels) never resolves an effort — even one persisted in config — so a
-     * stale value can't leak onto e.g. llama.cpp / ollama. */
+     * stale value can't leak onto e.g. ollama. */
     setenv("HAX_EFFORT", "high", 1);
     struct provider p3 = {.name = "test", .default_effort = "high", .list_efforts = NULL};
     expect_effort(&p3, "m", NULL);
 
-    /* A stale pick carried over from another backend lands on the nearest
-     * level offered rather than being sent verbatim. test_list_efforts
-     * offers {low, high}, so "medium" rounds down and keeps the user's
-     * intent instead of reverting to the provider default. */
-    setenv("HAX_EFFORT", "medium", 1);
+    /* A stale pick carried over from another backend is rounded onto an
+     * offered level (effort_clamp owns the rule) rather than sent verbatim
+     * or reverted to the provider default. test_list_efforts offers
+     * {low, high}. */
+    setenv("HAX_EFFORT", "minimal", 1);
     expect_effort(&p, "m", "low");
     expect_effort(&p2, "m", "low");
-    /* Above everything offered clamps down too. */
     setenv("HAX_EFFORT", "xhigh", 1);
-    expect_effort(&p, "m", "high");
+    expect_effort(&p2, "m", "high");
     /* A name with no place in the ladder can't be clamped, so the provider
      * default answers — and when there is none, nothing is sent. */
     setenv("HAX_EFFORT", "ludicrous", 1);
     expect_effort(&p, "m", "high");
     expect_effort(&p2, "m", NULL);
     unsetenv("HAX_EFFORT");
+}
+
+static const char *const RESYNC_LADDER[] = {"low", "medium", "high", "max"};
+
+static size_t resync_list_efforts(struct provider *p, const char *const **out)
+{
+    (void)p;
+    *out = RESYNC_LADDER;
+    return sizeof(RESYNC_LADDER) / sizeof(RESYNC_LADDER[0]);
+}
+
+/* What a landing probe publishes: this model stops at "high". */
+static void store_efforts_up_to_high(struct provider *provider)
+{
+    struct model_info m;
+    model_info_init(&m);
+    m.id = xstrdup("model-a");
+    effort_set_add(&m.efforts, "low");
+    effort_set_add(&m.efforts, "medium");
+    effort_set_add(&m.efforts, "high");
+    model_meta_store(provider, &m);
+    model_info_clear(&m);
+}
+
+/* A session configured for "max" before the provider has reported anything. */
+static void init_resync_session(struct agent_session *session, struct provider *provider)
+{
+    setenv("HAX_MODEL", "model-a", 1);
+    setenv("HAX_EFFORT", "max", 1);
+    struct hax_opts opts = {0};
+    agent_session_init(session, provider, &opts);
+    unsetenv("HAX_MODEL");
+}
+
+/* The probe behind a narrowing runs in the background, so a session resolves its effort before
+ * any answer exists. The next user turn has to pick the answer up: nothing else re-resolves until
+ * the user switches something. */
+static void test_resync_effort_follows_late_metadata(void)
+{
+    struct provider provider = {.name = "test", .list_efforts = resync_list_efforts};
+    struct agent_session session;
+    init_resync_session(&session, &provider);
+    EXPECT_STR_EQ(session.effort, "max");
+    char *prev = (char *)"sentinel";
+    EXPECT(agent_session_resync_effort(&session, &provider, NULL, &prev) == 0);
+    EXPECT(prev == NULL); /* nothing replaced, nothing handed back */
+
+    /* The replaced value comes back for the frontend's note, since the banner still shows it. */
+    store_efforts_up_to_high(&provider);
+    EXPECT(agent_session_resync_effort(&session, &provider, NULL, &prev) == 1);
+    EXPECT_STR_EQ(session.effort, "high");
+    EXPECT_STR_EQ(prev, "max");
+    free(prev);
+    EXPECT(agent_session_resync_effort(&session, &provider, NULL, NULL) == 0);
+
+    unsetenv("HAX_EFFORT");
+    agent_session_free(&session);
+    model_meta_release(&provider);
+}
+
+/* A log opened with the startup effort records the resynced one, which the next request sends. */
+static void test_resync_effort_stages_log_selection(void)
+{
+    setenv("XDG_STATE_HOME", t_tempdir(), 1);
+    struct provider provider = {.name = "test", .list_efforts = resync_list_efforts};
+    struct agent_session session;
+    init_resync_session(&session, &provider);
+    struct session_log *log = session_log_open("test", "model-a", NULL, session.effort, NULL);
+    EXPECT(log != NULL);
+
+    store_efforts_up_to_high(&provider);
+    EXPECT(agent_session_resync_effort(&session, &provider, log, NULL) == 1);
+    struct item prompt = {.kind = ITEM_USER_MESSAGE, .text = (char *)"hi"};
+    session_log_append(log, &prompt, 1);
+    char *path = xstrdup(session_log_path(log));
+    session_log_close(log);
+
+    struct session_meta meta;
+    EXPECT(session_read_meta(path, &meta) == 0);
+    EXPECT_STR_EQ(meta.effort, "high");
+    session_meta_free(&meta);
+    free(path);
+    unsetenv("HAX_EFFORT");
+    agent_session_free(&session);
+    model_meta_release(&provider);
 }
 
 static char *test_model_label(struct provider *p, const char *model)
@@ -453,6 +592,31 @@ static void test_session_add_tool_appends(void)
 
     agent_session_free(&s);
     unsetenv("HAX_MODEL");
+}
+
+/* The session outlives the host's def, so nested item properties must be copied too. */
+static void test_session_add_tool_copies_item_params(void)
+{
+    struct provider p = {.name = "test", .default_model = "m"};
+    struct hax_opts opts = {0};
+    struct agent_session s;
+    agent_session_init(&s, &p, &opts);
+
+    char item_name[] = "key";
+    struct tool_param item_params[] = {{.name = item_name, .type = "string", .required = 1}};
+    struct tool_param params[] = {
+        {.name = "entries", .type = "array", .item_params = item_params, .n_item_params = 1}};
+    struct tool_def def = {.name = "batch", .params = params, .n_params = 1};
+    EXPECT(agent_session_add_tool(&s, &def) == 0);
+    item_name[0] = 'X';
+    memset(item_params, 0, sizeof(item_params));
+
+    const struct tool_param *copied = &s.tools[s.n_tools - 1].params[0];
+    EXPECT(copied->n_item_params == 1);
+    EXPECT(copied->item_params != item_params);
+    EXPECT_STR_EQ(copied->item_params[0].name, "key");
+    EXPECT(copied->item_params[0].required == 1);
+    agent_session_free(&s);
 }
 
 static void test_session_add_tool_replaces_builtin(void)
@@ -924,6 +1088,28 @@ static void test_last_context_tokens(void)
     agent_session_free(&session);
 }
 
+/* The limit comes from the same record as the window use, so a later record without token
+ * counts cannot pair its limit with an earlier record's tokens. */
+static void test_last_context_limit(void)
+{
+    struct agent_session session = {0};
+    EXPECT(agent_session_last_context_limit(&session) == -1);
+
+    agent_session_add_user(&session, "hello");
+    struct stream_usage usage = reported_usage();
+    agent_session_add_turn_usage(&session, NULL, &usage, 1000, NULL, ITEM_ORIGIN_NONE);
+    EXPECT(agent_session_last_context_limit(&session) == -1);
+    session.items[session.n_items - 1].usage->context_limit = 128000;
+    EXPECT(agent_session_last_context_limit(&session) == 128000);
+
+    struct stream_usage unreported = {-1, -1, -1, -1, -1, -1};
+    agent_session_add_turn_usage(&session, NULL, &unreported, 1000, NULL, ITEM_ORIGIN_NONE);
+    session.items[session.n_items - 1].usage->context_limit = 64000;
+    EXPECT(agent_session_last_context_limit(&session) == 128000);
+
+    agent_session_free(&session);
+}
+
 static void append_tool_turn(struct agent_session *session, const char *call_id, const char *output)
 {
     agent_session_append(session, (struct item){.kind = ITEM_TOOL_CALL,
@@ -982,44 +1168,72 @@ static void test_compact_failures_clear(void)
     unsetenv("HAX_SYSTEM_PROMPT");
 }
 
-static void test_has_reported_usage(void)
+/* Binding a record reads what its tail owes the run and reopens its file only when recording. */
+/* The refresh starts while the resumed prompt waits rather than at the first send. */
+static void test_prepare_resumed_starts_catalog_refresh(void)
 {
+    struct loopback server = {0};
+    loopback_reply_ok(&server, 0, "{}");
+    int port = loopback_start(&server);
+    EXPECT(port > 0);
+    setenv("XDG_CACHE_HOME", t_tempdir(), 1);
+    char *url = xasprintf("http://127.0.0.1:%d/api.json", port);
+    setenv("HAX_CATALOG_URL", url, 1);
+    free(url);
+    setenv("HAX_NO_SESSION", "1", 1);
+    struct provider provider = {.name = "test", .catalog_id = "test"};
+    struct session_meta recorded = {.provider = "test", .model = "model"};
     struct agent_session session = {0};
-    EXPECT(!agent_session_has_reported_usage(&session));
-
+    session.model = xstrdup("model");
     agent_session_add_user(&session, "hello");
-    EXPECT(!agent_session_has_reported_usage(&session));
 
-    /* A duration-only usage record neither prices nor bounds anything. */
-    struct stream_usage unreported = {-1, -1, -1, -1, -1, -1};
-    agent_session_add_turn_usage(&session, NULL, &unreported, 1000, NULL, ITEM_ORIGIN_NONE);
-    EXPECT(!agent_session_has_reported_usage(&session));
+    struct agent_resumed resumed;
+    agent_session_prepare_resumed(&session, &provider, "/nonexistent/session.jsonl", &recorded,
+                                  NULL, &resumed);
+    const struct timespec poll_interval = {.tv_nsec = 10000000};
+    for (int i = 0; i < 300 && !atomic_load(&server.served); i++)
+        nanosleep(&poll_interval, NULL);
+    EXPECT(atomic_load(&server.served) == 1);
 
-    struct stream_usage usage = reported_usage();
-    agent_session_add_turn_usage(&session, NULL, &usage, 1000, NULL, ITEM_ORIGIN_NONE);
-    EXPECT(agent_session_has_reported_usage(&session));
-
-    /* An undone turn's usage record still prices the session. */
-    agent_session_retire(&session, 1);
-    EXPECT(session.n_items == 1);
-    EXPECT(agent_session_has_reported_usage(&session));
+    catalog_shutdown();
+    loopback_stop(&server);
     agent_session_free(&session);
-
-    /* A fork's inherited usage record bounds the live window but, once undone, neither prices nor
-     * bounds anything. */
-    struct agent_session fork = {0};
-    agent_session_add_user(&fork, "hello");
-    agent_session_add_turn_usage(&fork, NULL, &usage, 1000, NULL, ITEM_ORIGIN_NONE);
-    for (size_t i = 0; i < fork.n_items; i++)
-        fork.items[i].inherited = 1;
-    EXPECT(agent_session_has_reported_usage(&fork));
-    agent_session_retire(&fork, 0);
-    EXPECT(fork.n_items == 0);
-    EXPECT(!agent_session_has_reported_usage(&fork));
-    agent_session_free(&fork);
+    unsetenv("HAX_NO_SESSION");
+    unsetenv("HAX_CATALOG_URL");
 }
 
-/* Binding a record reads what its tail owes the run and reopens its file only when recording. */
+/* Binding a record reads only what it recorded, so a model probe still in flight does not hold up
+ * the replay. */
+static void test_prepare_resumed_skips_metadata_wait(void)
+{
+    struct loopback server = {.hold = 1};
+    loopback_reply_ok(&server, 0, "{}");
+    probe_fixture_port = loopback_start(&server);
+    EXPECT(probe_fixture_port > 0);
+    struct provider provider = {.name = "test", .probe_model = probe_fixture_hook};
+    struct session_meta recorded = {.provider = "test", .model = "model"};
+    struct agent_session session = {0};
+    session.model = xstrdup("model");
+    setenv("HAX_NO_SESSION", "1", 1);
+    agent_session_add_user(&session, "hello");
+    struct stream_usage usage = reported_usage();
+    agent_session_add_turn_usage(&session, NULL, &usage, 1000, NULL, ITEM_ORIGIN_NONE);
+    model_meta_refresh(&provider, session.model);
+
+    struct agent_resumed resumed;
+    long started_ms = monotonic_ms();
+    agent_session_prepare_resumed(&session, &provider, "/nonexistent/session.jsonl", &recorded,
+                                  NULL, &resumed);
+    EXPECT(monotonic_ms() - started_ms < 1000);
+
+    unsetenv("HAX_NO_SESSION");
+    agent_session_free(&session);
+    loopback_release(&server);
+    model_meta_wait(&provider, NULL, NULL);
+    model_meta_release(&provider);
+    loopback_stop(&server);
+}
+
 static void test_prepare_resumed(void)
 {
     struct provider mock = {.name = "mock"};
@@ -1064,8 +1278,13 @@ static void test_prepare_resumed(void)
 
 int main(void)
 {
+    /* First: the catalog refresh starts at most once per process. */
+    test_prepare_resumed_starts_catalog_refresh();
     test_session_append();
+    test_last_response_skips_empty_messages();
+    test_continue_marker_is_not_a_user_turn();
     test_find_tool();
+    test_set_tools_replaces_and_restores();
     test_build_system_prompt_raw();
     test_build_system_prompt_explicit_empty();
     test_build_system_prompt_none_sentinel();
@@ -1075,10 +1294,13 @@ int main(void)
     test_build_system_prompt_default_no_suffix();
     test_build_system_prompt_with_suffix();
     test_resolve_effort();
+    test_resync_effort_follows_late_metadata();
+    test_resync_effort_stages_log_selection();
     test_recording_enabled();
     test_session_init_model_label();
     test_session_init_raw();
     test_session_add_tool_appends();
+    test_session_add_tool_copies_item_params();
     test_session_add_tool_replaces_builtin();
     test_session_add_tool_grows_past_capacity();
     test_session_add_tool_rejects_raw_and_nameless();
@@ -1099,9 +1321,10 @@ int main(void)
     test_mark_interrupt_empty_session();
     test_resume_tail_classification();
     test_last_context_tokens();
+    test_last_context_limit();
     test_context_estimate();
     test_compact_failures_clear();
-    test_has_reported_usage();
     test_prepare_resumed();
+    test_prepare_resumed_skips_metadata_wait();
     T_REPORT();
 }

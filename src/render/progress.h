@@ -6,14 +6,10 @@
 extern "C" {
 #endif
 
-/* Render a single-line progress bar to stdout (no trailing newline).
- *
- * `frac` is clamped to [0,1]; `width` is the bar's cell count.
- * Whole-cell resolution — `frac * width` rounds to the nearest cell.
- * The whole bar is drawn at ANSI_DIM with the fill/empty contrast
- * coming from glyph density (full vs light-shade block in UTF-8;
- * '#'/'-' in the ASCII fallback). Quiet by design, intended for
- * status output that should recede behind conversation text. */
+/* Render a single-line progress bar to stdout, without a trailing newline. `frac` is clamped to
+ * [0,1] and rounded to whole cells of the `width`-cell bar. Fill and track differ by glyph density
+ * (full vs light-shade block; '#'/'-' without UTF-8), dimmed on a terminal so the bar recedes
+ * behind conversation text. */
 void progress_bar_print(double frac, int width);
 
 #ifdef __cplusplus

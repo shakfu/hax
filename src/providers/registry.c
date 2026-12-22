@@ -41,12 +41,15 @@ static const struct provider_def DEFS[] = {
          * rates; providers.codex.catalog_id renames or opts out of that identity. */
         .catalog_id = "openai",
         .send_cache_key = 1,
+        .system_message = "developer",
         /* The official client sends the catalog's per-model verbosity default, "low" for
          * effectively every served model; hax sends it flat rather than plumbing the flag. */
         .extra_body = "{\"text\": {\"verbosity\": \"low\"}}",
-        /* Models the backend routes only to the official CLI check both identities. */
+        /* Backend routing can depend on client identity, so present as the official CLI: some
+         * models once failed unless both headers named it. Keep the version close to current;
+         * see "Version pins" in docs/releasing.md. */
         .extra_headers = "{\"originator\": \"codex_cli_rs\","
-                         " \"User-Agent\": \"codex_cli_rs/0.144.1 hax/" HAX_VERSION "\"}",
+                         " \"User-Agent\": \"codex_cli_rs/0.179.0 hax/" HAX_VERSION "\"}",
         .probe_model = codex_probe_model,
         .list_models = codex_list_models,
         .query_usage = codex_query_usage,
@@ -62,6 +65,7 @@ static const struct provider_def DEFS[] = {
         .api_key_env = "OPENAI_API_KEY",
         .catalog_id = "openai",
         .send_cache_key = 1,
+        .system_message = "developer",
     },
     {
         .id = "anthropic",
@@ -103,6 +107,7 @@ static const struct provider_def DEFS[] = {
         .api_key_env = "OPENCODE_API_KEY",
         .catalog_id = "opencode",
         .metadata_api = "openai",
+        .system_message = "developer",
         .extra_headers = OPENCODE_HEADERS,
     },
     {
@@ -112,6 +117,7 @@ static const struct provider_def DEFS[] = {
         .api_key_env = "OPENCODE_API_KEY",
         .catalog_id = "opencode-go",
         .metadata_api = "openai",
+        .system_message = "developer",
         .extra_headers = OPENCODE_HEADERS,
         .query_usage = opencode_go_query_usage,
     },
@@ -143,8 +149,9 @@ static const struct provider_def DEFS[] = {
         /* llama-server has no per-request context-size control. */
         .length_hint = "llama-server's context is full — restart it with a larger "
                        "-c / --ctx-size",
-        /* Local reasoning is a per-model server toggle, not a categorical effort. */
-        .no_efforts = 1,
+        /* Effort levels come per model from /props, and the server leaves the chat template's
+         * thinking switch to the client. */
+        .reasoning_format = "chat-template",
         .parse_model = llamacpp_parse_model,
         .probe_model = llamacpp_probe_model,
         .model_label = llamacpp_model_label,
@@ -316,7 +323,7 @@ const struct provider_def *provider_default(void)
     return count ? defs[0] : NULL;
 }
 
-struct provider *provider_construct(const struct provider_def *def)
+struct provider *provider_construct_unwarmed(const struct provider_def *def)
 {
     struct provider *provider = def->construct ? def->construct(def) : http_provider_new(def);
     if (!provider)
@@ -325,8 +332,15 @@ struct provider *provider_construct(const struct provider_def *def)
     char *key = xasprintf("providers.%s.sort_models", def->id);
     provider->keep_model_order = !config_bool_or(key, 1);
     free(key);
-    /* Warm metadata for the model the provider will serve first; harmless without a probe
-     * hook. */
+    return provider;
+}
+
+struct provider *provider_construct(const struct provider_def *def)
+{
+    struct provider *provider = provider_construct_unwarmed(def);
+    if (!provider)
+        return NULL;
+    /* Warming does nothing for a provider without a probe hook. */
     const char *configured_model = config_str("model");
     model_meta_refresh(provider, configured_model && *configured_model ? configured_model
                                                                        : provider->default_model);

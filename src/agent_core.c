@@ -11,11 +11,13 @@
 #include "config.h"
 #include "diag.h"
 #include "effort.h"
+#include "item.h"
 #include "model_meta.h"
 #include "provider.h"
 #include "session.h"
 #include "subagent.h"
 #include "tool.h"
+#include "tool_schema.h"
 #include "transcript.h"
 #include "turn.h"
 #include "xalloc.h"
@@ -39,36 +41,41 @@ static const char DEFAULT_SYSTEM_PROMPT[] =
     "action is destructive or affects shared state, or you need a value you can't obtain. To ask, "
     "end your turn with one targeted question and a recommended default.\n"
     "\n"
-    "Prefer read/edit/write for ordinary file operations. Bash remains useful for searches, "
-    "pipelines, formatters, and bulk transformations.\n"
+    "Prefer read/edit/write for ordinary file operations. Run unrelated commands as separate tool "
+    "calls, several per response when independent, rather than joining them with `;`, `&&`, or "
+    "`echo` separators: the user sees each call on its own, which keeps your work easy to follow "
+    "and steer. Bash remains useful for searches, pipelines, formatters, and bulk "
+    "transformations.\n"
     "\n"
-    "When changing code:\n"
-    "- Make the smallest correct change that fits the existing style.\n"
-    "- Fix root causes, not symptoms. Don't fix unrelated bugs unless asked.\n"
-    "- Don't introduce new abstractions, helpers, or compatibility shims unless the task genuinely "
-    "needs them.\n"
-    "- Add a comment only when the *why* is non-obvious.\n"
-    "- If the project has a build, tests, or linter, run them before reporting done.\n"
+    "Keep changes focused on the request and consistent with the surrounding code. Avoid "
+    "abstractions the change doesn't need. Use clear names and structure to show what the code "
+    "does; use comments for rationale or constraints a reader couldn't otherwise infer.\n"
     "\n"
-    "Git: never commit, push, amend, branch, or run destructive commands (`reset --hard`, "
-    "`checkout --`, `branch -D`) unless the user explicitly asks. Never revert changes you didn't "
-    "make. If a hook or check fails, fix the cause; don't bypass with `--no-verify`.\n"
+    "Preserve the user's existing work. Don't commit, change branches, rewrite history, or push "
+    "unless asked.\n"
     "\n"
-    "If asked for a \"review\": lead with bugs, risks, and missing tests for the *proposed "
-    "change*, not a summary. A finding should be one the author would fix if they knew. Skip "
-    "pre-existing issues and trivial style. Calibrate severity honestly; no flattery. Empty "
-    "findings is a valid result.";
+    "In reviews, lead with findings, most important first, without recapping or praising the "
+    "change. Put minor points last. If you found no issues, say so briefly.";
 
 static const struct tool *const TOOLS[] = {
     &TOOL_READ, &TOOL_EDIT, &TOOL_WRITE, &TOOL_BASH, &TOOL_TASK_WAIT,
 };
-static const size_t N_TOOLS = sizeof(TOOLS) / sizeof(TOOLS[0]);
+#define N_TOOLS (sizeof(TOOLS) / sizeof(TOOLS[0]))
+
+static const struct tool *const *active_tools = TOOLS;
+static size_t n_active_tools = N_TOOLS;
+
+void agent_set_tools(const struct tool *const *table, size_t count)
+{
+    active_tools = table ? table : TOOLS;
+    n_active_tools = table ? count : N_TOOLS;
+}
 
 const struct tool *agent_find_tool(const char *name)
 {
-    for (size_t i = 0; i < N_TOOLS; i++) {
-        if (strcmp(TOOLS[i]->def.name, name) == 0)
-            return TOOLS[i];
+    for (size_t i = 0; i < n_active_tools; i++) {
+        if (strcmp(active_tools[i]->def.name, name) == 0)
+            return active_tools[i];
     }
     return NULL;
 }
@@ -230,12 +237,12 @@ void agent_session_init(struct agent_session *session, struct provider *provider
     session->effort = resolve_effort(provider, session->model);
 
     if (!opts->raw) {
-        session->tools = xmalloc(N_TOOLS * sizeof(*session->tools));
-        session->tools_owned = xcalloc(N_TOOLS, sizeof(*session->tools_owned));
-        session->cap_tools = N_TOOLS;
-        for (size_t i = 0; i < N_TOOLS; i++) {
+        session->tools = xmalloc(n_active_tools * sizeof(*session->tools));
+        session->tools_owned = xcalloc(n_active_tools, sizeof(*session->tools_owned));
+        session->cap_tools = n_active_tools;
+        for (size_t i = 0; i < n_active_tools; i++) {
             const struct tool_def *def =
-                TOOLS[i]->advertise ? TOOLS[i]->advertise() : &TOOLS[i]->def;
+                active_tools[i]->advertise ? active_tools[i]->advertise() : &active_tools[i]->def;
             if (def)
                 session->tools[session->n_tools++] = *def;
         }
@@ -263,7 +270,7 @@ void agent_session_reconfigure(struct agent_session *session, struct provider *p
 }
 
 int agent_session_resync_effort(struct agent_session *session, struct provider *provider,
-                                char **previous)
+                                struct session_log *log, char **previous)
 {
     if (previous)
         *previous = NULL;
@@ -285,21 +292,29 @@ int agent_session_resync_effort(struct agent_session *session, struct provider *
         free(session->effort);
     session->effort = effort;
     export_selection(provider, session);
+    session_log_set_meta(log, agent_provider_log_name(provider), session->model,
+                         session->model_label, session->effort, config_str("preset"));
     return 1;
+}
+
+static void tool_params_free(const struct tool_param *params, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        const struct tool_param *param = &params[i];
+        free((char *)param->name);
+        free((char *)param->type);
+        free((char *)param->item_type);
+        tool_params_free(param->item_params, param->n_item_params);
+        free((char *)param->description);
+    }
+    free((struct tool_param *)params);
 }
 
 /* Release a def deep-copied by agent_session_add_tool. Built-in defs point at static storage
  * and must never reach this. */
 static void tool_def_free(struct tool_def *def)
 {
-    for (size_t i = 0; i < def->n_params; i++) {
-        const struct tool_param *param = &def->params[i];
-        free((char *)param->name);
-        free((char *)param->type);
-        free((char *)param->item_type);
-        free((char *)param->description);
-    }
-    free((struct tool_param *)def->params);
+    tool_params_free(def->params, def->n_params);
     free((char *)def->name);
     free((char *)def->description);
     free((char *)def->schema_json);
@@ -312,24 +327,30 @@ static char *dup_or_null(const char *s)
     return s ? xstrdup(s) : NULL;
 }
 
+static struct tool_param *tool_params_copy(const struct tool_param *src, size_t count)
+{
+    if (!src || !count)
+        return NULL;
+    struct tool_param *params = xcalloc(count, sizeof(*params));
+    for (size_t i = 0; i < count; i++) {
+        params[i].name = dup_or_null(src[i].name);
+        params[i].type = dup_or_null(src[i].type);
+        params[i].item_type = dup_or_null(src[i].item_type);
+        params[i].item_params = tool_params_copy(src[i].item_params, src[i].n_item_params);
+        params[i].n_item_params = params[i].item_params ? src[i].n_item_params : 0;
+        params[i].description = dup_or_null(src[i].description);
+        params[i].required = src[i].required;
+        params[i].minimum = src[i].minimum;
+    }
+    return params;
+}
+
 static void tool_def_copy(struct tool_def *dst, const struct tool_def *src)
 {
-    struct tool_param *params = NULL;
-    if (src->n_params) {
-        params = xcalloc(src->n_params, sizeof(*params));
-        for (size_t i = 0; i < src->n_params; i++) {
-            params[i].name = dup_or_null(src->params[i].name);
-            params[i].type = dup_or_null(src->params[i].type);
-            params[i].item_type = dup_or_null(src->params[i].item_type);
-            params[i].description = dup_or_null(src->params[i].description);
-            params[i].required = src->params[i].required;
-            params[i].minimum = src->params[i].minimum;
-        }
-    }
     dst->name = dup_or_null(src->name);
     dst->description = dup_or_null(src->description);
-    dst->params = params;
-    dst->n_params = src->n_params;
+    dst->params = tool_params_copy(src->params, src->n_params);
+    dst->n_params = dst->params ? src->n_params : 0;
     dst->schema_json = dup_or_null(src->schema_json);
 }
 
@@ -573,6 +594,58 @@ long agent_session_last_context_tokens(const struct agent_session *session)
     return last_context_tokens(&window, NULL);
 }
 
+long agent_session_last_context_limit(const struct agent_session *session)
+{
+    struct context window = agent_session_context(session);
+    size_t at;
+    if (last_context_tokens(&window, &at) < 0)
+        return -1;
+    return window.items[at].usage->context_limit;
+}
+
+int agent_user_turn_item_index(const struct agent_session *session, size_t turn_index,
+                               size_t *item_index_out)
+{
+    size_t turns_seen = 0;
+    for (size_t i = 0; i < session->n_items; i++) {
+        if (item_is_typed_prompt(&session->items[i])) {
+            if (turns_seen == turn_index) {
+                *item_index_out = i;
+                return 0;
+            }
+            turns_seen++;
+        }
+    }
+    return -1;
+}
+
+size_t agent_user_turn_count(const struct agent_session *session)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < session->n_items; i++)
+        if (item_is_typed_prompt(&session->items[i]))
+            count++;
+    return count;
+}
+
+const char *agent_user_turn_text(const struct agent_session *session, size_t turn_index)
+{
+    size_t item_index;
+    if (agent_user_turn_item_index(session, turn_index, &item_index) != 0)
+        return NULL;
+    return session->items[item_index].text;
+}
+
+const char *agent_session_last_response(const struct agent_session *session, size_t from)
+{
+    for (size_t i = session->n_items; i > from; i--) {
+        const struct item *item = &session->items[i - 1];
+        if (item->kind == ITEM_ASSISTANT_MESSAGE && item->text && item->text[0])
+            return item->text;
+    }
+    return NULL;
+}
+
 long agent_session_context_estimate(const struct agent_session *session)
 {
     struct context window = agent_session_context(session);
@@ -592,37 +665,6 @@ long agent_session_context_estimate(const struct agent_session *session)
     return tokens + items_token_estimate(window.items + at + 1, window.n_items - at - 1);
 }
 
-static int usage_reports_tokens(const struct item *item)
-{
-    if (item->kind != ITEM_TURN_USAGE || !item->usage)
-        return 0;
-    const struct stream_usage *usage = &item->usage->usage;
-    return usage->input_tokens >= 0 || usage->output_tokens >= 0;
-}
-
-int agent_session_has_reported_usage(const struct agent_session *session)
-{
-    for (size_t i = 0; i < session->n_items; i++) {
-        if (usage_reports_tokens(&session->items[i]))
-            return 1;
-    }
-    /* A retired inherited usage record is neither this session's context nor its bill. */
-    for (size_t i = 0; i < session->n_retired; i++) {
-        if (!session->retired[i].inherited && usage_reports_tokens(&session->retired[i]))
-            return 1;
-    }
-    return 0;
-}
-
-/* The live path reads the context limit and rates only after the pre-request wait has let the
- * model probe land; a resumed record reads them before any request. Without reported tokens
- * nothing consults metadata, so there is nothing to wait for. */
-static void settle_resumed_metadata(struct provider *provider, const struct agent_session *session)
-{
-    if (provider && agent_session_has_reported_usage(session))
-        model_meta_wait_ms(provider, MODEL_META_WAIT_MS, NULL, NULL);
-}
-
 void agent_session_prepare_resumed(struct agent_session *session, struct provider *provider,
                                    const char *path, const struct session_meta *recorded,
                                    struct transcript_log *transcript, struct agent_resumed *out)
@@ -635,8 +677,9 @@ void agent_session_prepare_resumed(struct agent_session *session, struct provide
     session_log_set_meta(out->session_log, agent_provider_log_name(provider), session->model,
                          session->model_label, session->effort, config_str("preset"));
     transcript_log_append(transcript, session->items, session->n_items);
-
-    settle_resumed_metadata(provider, session);
+    /* Nothing here waits for metadata, but a due catalog refresh can run while the resumed prompt
+     * sits idle instead of holding up the first send. */
+    model_meta_prefetch(provider);
     out->tail = agent_session_resume_tail(session);
 }
 

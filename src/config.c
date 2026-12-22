@@ -52,7 +52,7 @@ static const struct config_setting REGISTRY[] = {
 
     /* display */
     {.key = "markdown", .env_var = "HAX_MARKDOWN", .default_value = "1",
-     .description = "Render Markdown in the terminal (TTY only; piped output is always raw)",
+     .description = "Render Markdown in the terminal (TTY only; piped output is raw)",
      .choices = CONFIG_CHOICES_BOOL, .editable = 1},
     {.key = "show_reasoning", .env_var = "HAX_SHOW_REASONING",
      .description = "Show reasoning/CoT deltas live (default off)",
@@ -69,9 +69,13 @@ static const struct config_setting REGISTRY[] = {
      .choices = "auto|terminal", .example = "100", .kind = CONFIG_KIND_INT, .min = 20,
      .editable = 1},
     {.key = "notify", .env_var = "HAX_NOTIFY", .default_value = "auto",
-     .description = "Desktop-notification style: auto, bel, osc9, off "
-                    "(auto detects from the terminal)",
+     .description = "Call you back when work ends while you are away: auto rings the bell, osc9 "
+                    "sends a desktop notification, bel rings every time, off stays quiet",
      .choices = "auto|bel|osc9|off", .editable = 1},
+    {.key = "program_status", .env_var = "HAX_PROGRAM_STATUS", .default_value = "auto",
+     .description = "Tell the terminal whether hax is working, waiting, done, or failed (OSC "
+                    "7501); auto skips terminals that would print it",
+     .choices = CONFIG_CHOICES_TRISTATE, .editable = 1},
     {.key = "theme", .env_var = "HAX_THEME", .default_value = "auto",
      .description = "Color theme: auto, dark, light, ansi, off (auto detects from the terminal)",
      .choices = "auto|dark|light|ansi|off", .editable = 1},
@@ -198,7 +202,8 @@ static const struct config_setting REGISTRY[] = {
      .choices = "chat|responses"},
     {.key = "providers.openai-compatible.reasoning_format",
      .env_var = "HAX_OPENAI_REASONING_FORMAT",
-     .description = "Reasoning request dialect: flat or nested", .choices = "flat|nested"},
+     .description = "Reasoning request dialect: flat, nested, or chat-template",
+     .choices = "flat|nested|chat-template"},
     {.key = "providers.openai-compatible.reasoning_roundtrip",
      .env_var = "HAX_OPENAI_REASONING_ROUNDTRIP", .keep_empty = 1,
      .description = "Replay reasoning text to the model (auto, off, or a field name)"},
@@ -211,6 +216,10 @@ static const struct config_setting REGISTRY[] = {
      .choices = CONFIG_CHOICES_TRISTATE,
      .description = "Send a stable prompt_cache_key (prefix-cache hint); auto uses the provider "
                     "default"},
+    {.key = "providers.openai-compatible.system_message", .env_var = "HAX_OPENAI_SYSTEM_MESSAGE",
+     .description = "Responses system prompt placement: instructions (top-level field) or "
+                    "developer (leading input message, which OpenAI models can cache)",
+     .choices = "instructions|developer"},
     {.key = "providers.openai-compatible.request_cost", .env_var = "HAX_OPENAI_REQUEST_COST",
      .choices = CONFIG_CHOICES_TRISTATE,
      .description = "Request usage accounting (`usage: {include: true}`) for per-response cost; "
@@ -852,8 +861,9 @@ char *config_prompt_expand(const char *value, char **error)
 {
     if (error)
         *error = NULL;
+    /* Provider JSON requires valid UTF-8, and an environment variable can carry any bytes. */
     if (value[0] != '@')
-        return xstrdup(value);
+        return utf8_sanitize(value, strlen(value));
 
     const char *spec = value + 1;
     char *path;
@@ -887,7 +897,6 @@ char *config_prompt_expand(const char *value, char **error)
     }
     free(path);
 
-    /* Provider JSON requires NUL-free, valid UTF-8. */
     char *clean = utf8_sanitize(content, len);
     free(content);
     size_t n = strlen(clean);

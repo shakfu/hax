@@ -160,8 +160,12 @@ bool construct(Agent &agent)
 
     /* One tool through `params`, one through `schema_json`, so both advertisement paths run. */
     static const struct tool_param record_params[] = {
-        {"agent", "string", nullptr, "The agent's tag.", 1, 0},
-        {"round", "integer", nullptr, "The round number.", 1, 1},
+        {.name = "agent", .type = "string", .description = "The agent's tag.", .required = 1},
+        {.name = "round",
+         .type = "integer",
+         .description = "The round number.",
+         .required = 1,
+         .minimum = 1},
     };
     struct tool_def record = {};
     record.name = "record";

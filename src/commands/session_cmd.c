@@ -10,7 +10,6 @@
 #include "catalog.h"
 #include "config.h"
 #include "model_meta.h"
-#include "provider.h"
 #include "session.h"
 #include "terminal/ansi.h"
 #include "terminal/ui.h"
@@ -89,6 +88,12 @@ void session_command(struct agent_state *state)
     struct session_rows rows = {0};
     char row[256], formatted[32];
 
+    /* The effort and context rows read model metadata, so let an in-flight probe land before
+     * printing anything. The budget runs from the probe's start, so the effort resync's own wait
+     * below finds it settled or spent. */
+    if (agent_wait_model_meta(state, state->provider) != 0)
+        return;
+
     const char *hint = session_log_resume_hint(state->session_log);
     print_session_row(&rows, "session", hint ? hint : "not recorded");
 
@@ -97,7 +102,7 @@ void session_command(struct agent_state *state)
         print_session_row(&rows, "preset", preset);
 
     /* Report the effort the next request will carry after metadata resolution. */
-    agent_session_resync_effort(state->session, state->provider, NULL);
+    agent_session_resync_effort(state->session, state->provider, state->session_log, NULL);
     const char *provider_name =
         (state->provider && state->provider->name) ? state->provider->name : "?";
     const char *model = (state->session && state->session->model && *state->session->model)

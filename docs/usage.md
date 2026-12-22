@@ -28,9 +28,11 @@ hax                              # interactive
 hax "fix the failing test"       # interactive, with a first prompt
 hax -p "fix the failing test"    # one-shot
 printf "explain x" | hax -p      # one-shot prompt from stdin
+git diff | hax -p "review"       # one-shot prompt with piped context
 hax -c                           # continue the latest session here
 hax --resume                     # pick a session for this directory
 hax --resume=ID -p "continue"    # resume non-interactively
+hax --usage                      # account usage across providers
 ```
 
 | Option | Purpose |
@@ -47,6 +49,8 @@ hax --resume=ID -p "continue"    # resume non-interactively
 | `--model=ID` | Select a model for this run. |
 | `--effort=LEVEL` | Select reasoning effort for this run. |
 | `--preset=NAME` | Apply a named preset; explicit provider/model/effort flags still win. `hax NAME` is a shortcut for it. |
+| `--usage` | Print account usage, as `/usage` does, and exit. Reports on the provider `--provider` or `--preset` selects, or else on every provider that reports usage and has credentials. |
+| `--md[=WHEN] [FILE]` | Print a Markdown file, or piped stdin, and exit: formatted on a terminal as in the REPL, with long documents paged; unchanged when piped or redirected. `--md=always` formats it wherever it goes, as for `less -R`. |
 | `-h`, `--help` | Show current CLI help. |
 | `-v`, `--version` | Show the version. |
 
@@ -55,14 +59,26 @@ A picker needs a terminal, so use `--resume=ID` rather than bare `--resume` with
 
 ### One-shot mode
 
-In one-shot mode, positional arguments are joined with spaces. With no arguments, a non-terminal
-stdin becomes the prompt. The final answer goes to stdout; the provider banner, usage stats, errors,
-and resume hint go to stderr. This makes `hax -p` safe to pipe without losing diagnostics:
+In one-shot mode, positional arguments are joined with spaces. Input piped or redirected into hax is
+added after them as context; with no arguments, that input is the prompt itself. hax reads that
+input until it ends, so redirect from `/dev/null` when hax should not read stdin, such as inside a
+`while read` loop or when started by a program that leaves stdin open.
+
+```sh
+gh pr diff 123 | hax -p "any issues with these changes?"
+hax -p "summarize the failures" <build.log
+```
+
+The final answer goes to stdout; the provider banner, usage stats, errors, and resume hint go to
+stderr. This makes `hax -p` safe to pipe without losing diagnostics:
 
 ```sh
 answer=$(hax -p "summarize the public API")
 hax -p "produce JSON only" >result.json 2>run.log
 ```
+
+On a terminal, the answer is shown as formatted Markdown, as in the REPL. Piped or redirected, it
+is the model's text without formatting.
 
 For orchestrators and scripts that want to observe a run as it happens — turns, tool calls,
 cost — `--json` (which implies `-p`) turns stdout into a JSONL event stream: the run's session
@@ -202,7 +218,7 @@ The editor supports common readline-style movement and history keys. Notable hax
 | Key | Action |
 | --- | --- |
 | Enter | Submit; at a paused empty prompt, continue without adding a message. |
-| Shift-Enter | Insert a newline if the terminal sends LF for it. |
+| Shift-Enter | Insert a newline in supported terminal setups. Otherwise, use Ctrl-J or Alt-Enter, or configure your terminal to send LF. |
 | Up / Down | Recall previous/next prompts. |
 | Ctrl-R | Search prompt history. |
 | Esc | Pause after the current step so you can steer. |
@@ -334,6 +350,22 @@ pause and interrupt from outside; see [One-shot mode](#one-shot-mode).
 Resuming an interrupted conversation (`--resume`, `-c`, `/resume`) offers the same empty-Enter
 continue at the first prompt.
 
+A spinner that only waits, such as fetching models, usage, or model details, has nothing to pause:
+the first Esc ends it and returns to the prompt. A message you just sent that was waiting on model
+details comes back to the prompt unsent.
+
+## Terminal notifications
+
+hax tells the terminal whether it is working, waiting for you, done, or failed (OSC 7501), so
+terminals that show program status can mark the tab that needs you. These reports never include
+your prompts or the model's answers. Set `program_status` to `off` to stop them.
+
+When hax finishes or stops after the terminal window lost focus, it also rings the bell. Until the
+terminal reports a focus change, hax assumes you are watching, so a terminal that does not report
+focus never rings; tmux reports it only with `set -g focus-events on`. Set `notify` to `bel` to ring
+every time, to `osc9` for a desktop notification that previews the answer instead, or to `off` for
+neither.
+
 ## Background tasks and delegation
 
 Long-running commands may detach into managed background tasks instead of being killed at the bash
@@ -370,11 +402,14 @@ a model that sets out to bypass them.
 
 ## Context, compaction, and usage
 
-After a turn, hax shows elapsed time, current context use, and spend when the provider or model
-metadata can supply it. A `~` marks estimated cost. `/session` shows the conversation's totals,
-including undone user turns and retried requests, with a token row per model when models were
-switched; a resumed session shows the same totals. `/usage` asks the provider for account-level
-usage when supported. One-shot runs put equivalent stats on stderr.
+When hax finishes working on a prompt, it shows how long that took, the current context use, and
+the conversation's spend so far, as far as the provider or model metadata can supply them. A `~`
+marks estimated cost. One-shot runs print the same line on stderr when they finish.
+
+`/session` shows the conversation's totals, including undone user turns and retried requests, with
+a token row per model when models were switched; a resumed session shows the same totals. `/usage`
+asks the provider for account-level usage, such as subscription limits or remaining credit, when
+supported; `hax --usage` does the same without starting a conversation.
 
 Automatic compaction summarizes the older part of the conversation as it nears a known context
 window: at 85%, or earlier on a small window to leave room for the summary. It runs only when the

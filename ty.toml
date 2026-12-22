@@ -1,0 +1,20 @@
+[environment]
+# The same floor as ruff.toml's target-version.
+python-version = "3.9"
+
+[src]
+# Kept in step with extend-exclude in ruff.toml.
+exclude = [
+    "bindings",
+    "rxa",
+    "tests/bindings",
+    "tests/e2e/test_acp.py",
+    "tests/e2e/test_decompose.py",
+]
+
+[rules]
+# Bare generics such as `dict` or `Popen` hide their element types from every use.
+missing-type-argument = "error"
+
+[terminal]
+error-on-warning = true

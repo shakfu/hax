@@ -10,6 +10,7 @@
 #include "agent_core.h"
 #include "agent_loop.h"
 #include "buf.h"
+#include "item.h"
 #include "provider.h"
 #include "tool.h"
 #include "xalloc.h"

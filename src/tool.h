@@ -2,7 +2,8 @@
 #ifndef HAX_TOOL_H
 #define HAX_TOOL_H
 
-#include "provider.h"
+#include "item.h"
+#include "tool_schema.h"
 
 #ifdef __cplusplus
 extern "C" {

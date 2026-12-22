@@ -90,8 +90,8 @@ Protocol expects to approve edits and commands in its own interface, so hax asks
 `bash`, `edit`, or `write` call. The REPL and one-shot modes never ask.
 
 What hax provides instead is control and restraint, not enforcement: the default system prompt
-forbids destructive git operations and tells the model to ask before irreversible actions, Esc
-pauses a running turn for steering, and `max_turns` can bound unattended runs.
+tells the model to preserve your work and ask before destructive actions, Esc pauses a running
+turn for steering, and `max_turns` can bound unattended runs.
 
 ### No custom slash commands
 

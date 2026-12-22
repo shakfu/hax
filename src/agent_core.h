@@ -13,6 +13,10 @@
 extern "C" {
 #endif
 
+struct session_log;
+struct session_meta;
+struct transcript_log;
+
 /* State and conversation-record bookkeeping shared by the interactive and one-shot frontends:
  * the canonical flat item log (struct agent_session) with its views and mutators, and the
  * helpers that keep the record consistent with its logs and background tasks. Anything here
@@ -33,6 +37,11 @@ struct hax_opts {
     int provider_autoselected; /* show the one-shot provider-selection banner */
     int json;                  /* one-shot: stream conversation records as JSONL on stdout */
 };
+
+/* Replace the tools that agent_find_tool resolves and new sessions advertise. `table` is borrowed
+ * and must outlive its use; NULL restores the built-in tools. Swap it only between sessions: a
+ * session advertises the tools present at its init but resolves calls later. */
+void agent_set_tools(const struct tool *const *table, size_t count);
 
 const struct tool *agent_find_tool(const char *name);
 
@@ -100,10 +109,11 @@ int agent_session_add_tool(struct agent_session *session, const struct tool_def 
  * provider with no configured or default model leaves the model unset until one is chosen. */
 void agent_session_reconfigure(struct agent_session *session, struct provider *provider);
 
-/* Wait for model metadata and update cached effort. Returns true if it changed. `previous`, when
- * non-NULL, receives ownership of the replaced value; otherwise the old value is freed. */
+/* Wait for model metadata and update cached effort, staging a change as `log`'s selection
+ * (NULL-safe). Returns true if it changed. `previous`, when non-NULL, receives ownership of the
+ * replaced value; otherwise the old value is freed. */
 int agent_session_resync_effort(struct agent_session *session, struct provider *provider,
-                                char **previous);
+                                struct session_log *log, char **previous);
 
 void agent_session_free(struct agent_session *session);
 
@@ -164,10 +174,6 @@ enum agent_resume_tail {
 
 enum agent_resume_tail agent_session_resume_tail(const struct agent_session *session);
 
-struct session_log;
-struct session_meta;
-struct transcript_log;
-
 /* What an adopted record leaves for the run continuing it. */
 struct agent_resumed {
     struct session_log *session_log; /* owned; NULL unless recording reopened the file */
@@ -176,9 +182,9 @@ struct agent_resumed {
 
 /* Bind an adopted record at `path` to the run continuing it: reopen the file for appending when
  * recording is enabled, stage the live selection there, append the history to `transcript`,
- * settle model metadata, and read what the record's tail owes the run. `recorded` is the file's
- * own selection, against which the staged one reads as an override. Call after the provider is
- * final and before anything consults model metadata. */
+ * start a due catalog refresh in the background (model_meta_prefetch), and read what the record's
+ * tail owes the run. `recorded` is the file's own selection, against which the staged one reads as
+ * an override. Call after the provider is final. */
 void agent_session_prepare_resumed(struct agent_session *session, struct provider *provider,
                                    const char *path, const struct session_meta *recorded,
                                    struct transcript_log *transcript, struct agent_resumed *out);
@@ -189,14 +195,29 @@ void agent_session_prepare_resumed(struct agent_session *session, struct provide
  * describes the summarized request rather than the fresh seed's window, is ignored. */
 long agent_session_last_context_tokens(const struct agent_session *session);
 
+/* Context limit recorded with the usage record agent_session_last_context_tokens() reads, or -1
+ * when there is no such record or it predates recorded limits. */
+long agent_session_last_context_limit(const struct agent_session *session);
+
+/* Count typed user prompts; synthetic compaction and continuation messages are excluded. */
+size_t agent_user_turn_count(const struct agent_session *session);
+
+/* Store the item index of a zero-based user turn in *item_index_out. Returns 0, or -1 when out of
+ * range. */
+int agent_user_turn_item_index(const struct agent_session *session, size_t turn_index,
+                               size_t *item_index_out);
+
+/* Return borrowed prompt text for a zero-based user turn, or NULL when out of range. */
+const char *agent_user_turn_text(const struct agent_session *session, size_t turn_index);
+
+/* Text of the newest non-empty assistant message at item index `from` or later, borrowed from the
+ * session, or NULL. */
+const char *agent_session_last_response(const struct agent_session *session, size_t from);
+
 /* agent_session_last_context_tokens() plus an items_token_estimate() of what that usage
  * record's request could not count: tool results answering its response and everything appended
  * after it, such as task notes. -1 when no usage record reports window use. */
 long agent_session_context_estimate(const struct agent_session *session);
-
-/* Whether any usage record that model metadata can price or bound reports input or output
- * tokens: live records, inherited or not, and retired records of this session's own turns. */
-int agent_session_has_reported_usage(const struct agent_session *session);
 
 struct turn;
 
@@ -207,9 +228,6 @@ struct agent_absorb_result {
 
 /* Transfer completed turn items into the session. The caller still owns and resets `turn`. */
 struct agent_absorb_result agent_session_absorb(struct agent_session *session, struct turn *turn);
-
-struct transcript_log;
-struct session_log;
 
 /* Record items both logs have not seen yet; NULL-safe on either log. */
 void agent_flush_logs(struct transcript_log *tlog, struct session_log *slog,

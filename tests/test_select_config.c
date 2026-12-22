@@ -21,15 +21,14 @@
 #include "text/completion.h"
 #include "transport/http.h"
 
-/* select.c reaches into agent.c for these; stub them so the test links without pulling the whole
- * REPL graph. */
+/* Doubles for the REPL operations select.c requests. */
 static int g_apply_calls;
 static int g_apply_replace_model;
 static struct provider *g_applied_provider;
 static enum apply_announce g_apply_announce;
 
-void agent_apply_settings(struct agent_state *state, struct provider *provider,
-                          enum apply_announce announce)
+static void record_apply(struct agent_state *state, struct provider *provider,
+                         enum apply_announce announce)
 {
     g_apply_announce = announce;
     g_apply_calls++;
@@ -39,10 +38,15 @@ void agent_apply_settings(struct agent_state *state, struct provider *provider,
         state->session->model = xstrdup(config_str("model"));
     }
 }
-void agent_display_refresh(struct agent_state *state)
+static void ignore_display_refresh(struct agent_state *state)
 {
     (void)state;
 }
+
+static const struct agent_ops OPS = {
+    .apply_settings = record_apply,
+    .display_refresh = ignore_display_refresh,
+};
 
 /* Scripted picker: each call selects the row whose label matches the next
  * entry (NULL or past the end = cancel). One script drives both the outer
@@ -55,7 +59,7 @@ static char g_picked_description[256];
 static int g_picker_calls;
 static char g_offered_labels[512]; /* the last picker's labels, each followed by '\n' */
 
-long picker_run(const struct picker_opts *options)
+static long scripted_picker(const struct picker_opts *options)
 {
     g_picker_calls++;
     g_offered_labels[0] = '\0';
@@ -115,6 +119,7 @@ static struct agent_state *fresh_state(void)
     memset(&g_render, 0, sizeof g_render);
     memset(&g_session, 0, sizeof g_session);
     memset(&g_state, 0, sizeof g_state);
+    g_state.ops = &OPS;
     g_state.render = &g_render;
     g_state.session = &g_session;
     return &g_state;
@@ -847,6 +852,7 @@ static void test_preset_applies_whole_selection(void)
 
 int main(void)
 {
+    picker_set_runner(scripted_picker);
     test_unknown_setting();
     test_readonly_paths();
     test_set_and_default();

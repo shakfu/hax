@@ -14,12 +14,14 @@
 #include "agent_stats.h"
 #include "agent_stream.h"
 #include "banner.h"
+#include "busy.h"
 #include "catalog.h"
 #include "compact.h"
 #include "config.h"
 #include "diag.h"
 #include "file_mention.h"
 #include "history.h"
+#include "item.h"
 #include "model_meta.h"
 #include "paste_image.h"
 #include "provider.h"
@@ -31,10 +33,10 @@
 #include "render/disp.h"
 #include "render/footer.h"
 #include "render/markdown.h"
+#include "render/md_print.h"
 #include "render/render_ctx.h"
 #include "system/cancel.h"
 #include "system/clock.h"
-#include "system/fs.h"
 #include "system/locale.h"
 #include "system/spawn.h"
 #include "system/tempfiles.h"
@@ -44,6 +46,7 @@
 #include "terminal/input_core.h"
 #include "terminal/interrupt.h"
 #include "terminal/notify.h"
+#include "terminal/pager.h"
 #include "terminal/theme.h"
 #include "terminal/ui.h"
 #include "terminal/vt_resolve.h"
@@ -73,14 +76,6 @@ static void md_emit_to_disp(const char *bytes, size_t byte_count, int is_raw, vo
         disp_write(disp, bytes, byte_count);
 }
 
-static int markdown_enabled(void)
-{
-    /* Cursor-addressed Markdown must never leak into piped output. */
-    if (!isatty(fileno(stdout)))
-        return 0;
-    return config_bool("markdown");
-}
-
 static int reasoning_visible(void)
 {
     return config_bool("show_reasoning");
@@ -89,27 +84,43 @@ static int reasoning_visible(void)
 void agent_display_refresh(struct agent_state *state)
 {
     theme_init();
+    notify_status_refresh();
     struct render_ctx *render = state->render;
     render->show_reasoning = reasoning_visible();
     if (render->md) {
         md_free(render->md);
         render->md = NULL;
     }
-    if (markdown_enabled())
-        render->md = md_new(md_emit_to_disp, &render->disp, md_cols());
+    if (md_stdout_formatted())
+        render->md = md_new(md_emit_to_disp, &render->disp, md_cols(), term_width());
+}
+
+int agent_wait_model_meta(struct agent_state *state, struct provider *provider)
+{
+    struct busy *busy = busy_begin("fetching model metadata...");
+    model_meta_wait_ms(provider, MODEL_META_WAIT_MS, busy_tick, NULL);
+    if (busy_end(busy)) {
+        disp_sync_external_line(&state->render->disp);
+        return -1;
+    }
+    return 0;
 }
 
 /* Show one summary per user turn: its duration, the latest context snapshot, and cumulative
- * session spend. Wrap only at segment boundaries to keep values intact. */
+ * session spend. Wrap only at segment boundaries to keep values intact. A positive
+ * `context_limit` replaces the live model's. */
 static void display_stats_line(struct render_ctx *render, const struct provider *provider,
-                               const struct agent_session *session, long elapsed_ms)
+                               const struct agent_session *session, long elapsed_ms,
+                               long context_limit)
 {
     struct agent_stats stats;
     agent_stats_collect(session, 0, 0, provider, &stats);
+    if (context_limit <= 0)
+        context_limit = model_meta_context(provider, session->model);
     char segments[AGENT_STATS_MAX_SEGMENTS][AGENT_STATS_SEGMENT_LEN];
-    int segment_count = agent_format_stats_segments(
-        segments, stats.context_tokens, model_meta_context(provider, session->model), elapsed_ms,
-        stats.total.spend, stats.total.spend_estimated);
+    int segment_count =
+        agent_format_stats_segments(segments, stats.context_tokens, context_limit, elapsed_ms,
+                                    stats.total.spend, stats.total.spend_estimated);
     if (segment_count == 0)
         return;
 
@@ -215,6 +226,13 @@ static int cursor_supported(void)
     return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
 }
 
+/* Runs from a fatal-signal handler, so it calls only async-signal-safe code. */
+static void fatal_signal_cleanup(void)
+{
+    bash_shell_pgids_kill();
+    notify_status_withdraw();
+}
+
 static void cursor_show(void)
 {
     if (!cursor_supported())
@@ -231,66 +249,16 @@ static void cursor_hide(void)
     fflush(stdout);
 }
 
-/* Without -R, less prints SGR as the literal text "ESC[1m", and a $PAGER naming it routinely omits
- * the option. It goes directly after the command word: appending would hand it to the last stage
- * of a pipeline, or place it past a `--`. Repeating the user's own -R is harmless. */
-static char *pager_with_color(const char *command)
-{
-    char *head = fs_shell_head(command);
-    if (!head)
-        return xstrdup(command);
-    const char *name = strrchr(head, '/');
-    name = name ? name + 1 : head;
-    size_t head_end = strspn(command, " \t") + strlen(head);
-    char *colored = strcmp(name, "less") == 0
-                        ? xasprintf("%.*s -R%s", (int)head_end, command, command + head_end)
-                        : xstrdup(command);
-    free(head);
-    return colored;
-}
-
-/* Fall back to `more` (passes SGR through) since minimal installs often lack less. A broken $PAGER
- * is an error, not a fallback trigger — silently substituting would hide it. Returns an allocated
- * command, or NULL after reporting why. */
-static char *resolve_pager(void)
-{
-    static const char *const FALLBACKS[] = {"less", "more"};
-
-    const char *configured = getenv("PAGER");
-    if (configured && *configured) {
-        if (fs_shell_head_resolves(configured))
-            return pager_with_color(configured);
-        ui_error("$PAGER (%s) not found — fix it, or unset it to use a fallback", configured);
-        return NULL;
-    }
-    for (size_t i = 0; i < sizeof(FALLBACKS) / sizeof(FALLBACKS[0]); i++) {
-        char *found = fs_which(FALLBACKS[i]);
-        if (found) {
-            free(found);
-            return pager_with_color(FALLBACKS[i]);
-        }
-    }
-    ui_error("no pager found — install less or set $PAGER");
-    return NULL;
-}
-
-/* Probe before forking: `sh -c` on a missing pager exits 127 only after hax has already written
- * the content into a dead pipe. */
 static int view_pager_open(struct spawn_pipe *pipe)
 {
-    char *pager = resolve_pager();
-    if (!pager) {
-        /* No disp in modal context; restore the block gap before the repainted prompt. */
-        putchar('\n');
-        return -1;
-    }
-    /* The conversation is arbitrary UTF-8: a pager that cannot decode it escapes the body itself,
-     * not merely the decorations around it. */
-    pager = spawn_shell_cmd_force_utf8(pager);
-    /* Keep pager signals in the child; early pager exit must become EPIPE, not terminate hax. */
-    int rc = spawn_pipe_open_write(pipe, pager);
-    free(pager);
-    return rc;
+    char *error = NULL;
+    if (pager_open(pipe, &error) == 0)
+        return 0;
+    ui_error("%s", error);
+    free(error);
+    /* No disp in modal context; restore the block gap before the repainted prompt. */
+    putchar('\n');
+    return -1;
 }
 
 static char *capture_paste(void *user)
@@ -335,8 +303,8 @@ static void show_history_cb(void *user)
     if (!memory_stream)
         return;
     render.disp.sink = memory_stream;
-    if (markdown_enabled())
-        render.md = md_new(md_emit_to_disp, &render.disp, md_cols());
+    if (md_stdout_formatted())
+        render.md = md_new(md_emit_to_disp, &render.disp, md_cols(), term_width());
 
     banner_identity(memory_stream, state->provider, session);
     /* Pager progress is byte-based, so include the prompt count when nonzero. */
@@ -583,9 +551,12 @@ static void replay_user_turn(struct render_ctx *render, const struct agent_sessi
         disp_putc(&render->disp, '\n');
     disp_commit_newlines(&render->disp);
     disp_flush(&render->disp);
-    /* A resumed screen ends as the original did, with the last user turn's stats. */
+    /* A resumed screen ends as the original did, with the last user turn's stats. A record
+     * predating recorded limits falls back to the live limit without waiting for the model probe,
+     * so it may read the catalog's limit rather than the provider's. */
     if (provider)
-        display_stats_line(render, provider, session, session->last_user_turn_ms);
+        display_stats_line(render, provider, session, session->last_user_turn_ms,
+                           agent_session_last_context_limit(session));
 }
 
 void agent_resume_session(struct agent_state *state, const char *path)
@@ -626,39 +597,6 @@ void agent_resume_session(struct agent_state *state, const char *path)
     replay_user_turn(state->render, session, "resumed", state->provider);
 }
 
-static int turn_item_index(const struct agent_session *session, size_t turn_index,
-                           size_t *item_index_out)
-{
-    size_t turns_seen = 0;
-    for (size_t i = 0; i < session->n_items; i++) {
-        if (item_is_typed_prompt(&session->items[i])) {
-            if (turns_seen == turn_index) {
-                *item_index_out = i;
-                return 0;
-            }
-            turns_seen++;
-        }
-    }
-    return -1;
-}
-
-size_t agent_user_turn_count(const struct agent_session *session)
-{
-    size_t count = 0;
-    for (size_t i = 0; i < session->n_items; i++)
-        if (item_is_typed_prompt(&session->items[i]))
-            count++;
-    return count;
-}
-
-const char *agent_user_turn_text(const struct agent_session *session, size_t turn_index)
-{
-    size_t item_index;
-    if (turn_item_index(session, turn_index, &item_index) != 0)
-        return NULL;
-    return session->items[item_index].text;
-}
-
 /* Shared tail of /undo and /fork. `cut_index` is the item truncation point; `turn_index`
  * identifies the first discarded prompt to stage for recall. An undo retires the cut items, whose
  * requests this session still paid for; a fork leaves them to the source session. */
@@ -693,7 +631,7 @@ void agent_undo(struct agent_state *state, size_t turn_index)
 {
     struct agent_session *session = state->session;
     size_t cut_index;
-    if (turn_item_index(session, turn_index, &cut_index) != 0)
+    if (agent_user_turn_item_index(session, turn_index, &cut_index) != 0)
         return;
     if (cut_index > 0 && session->items[cut_index - 1].kind == ITEM_TURN_BOUNDARY)
         cut_index--;
@@ -721,7 +659,7 @@ void agent_fork(struct agent_state *state, size_t turn_index)
     if (turn_index >= agent_user_turn_count(session)) {
         cut_index = session->n_items;
     } else {
-        if (turn_item_index(session, turn_index, &cut_index) != 0)
+        if (agent_user_turn_item_index(session, turn_index, &cut_index) != 0)
             return;
         if (cut_index > 0 && session->items[cut_index - 1].kind == ITEM_TURN_BOUNDARY)
             cut_index--;
@@ -795,9 +733,10 @@ static void compact_notice(struct render_ctx *render, const char *format, ...)
 
 /* Run a compaction under whatever interrupt watch the caller holds, showing the "compacting..."
  * spinner and an outcome notice. The spinner stays up, relabeled "working...", for the work that
- * follows. Returns 1 only when a seed was appended. */
-static int compact_conversation(struct agent_state *state, const char *instructions,
-                                enum compact_reason reason)
+ * follows. A non-NULL `error_message` receives an owned copy of the provider's error, if any. */
+static enum compact_outcome compact_conversation(struct agent_state *state,
+                                                 const char *instructions,
+                                                 enum compact_reason reason, char **error_message)
 {
     struct agent_session *session = state->session;
     struct provider *provider = state->provider;
@@ -807,19 +746,22 @@ static int compact_conversation(struct agent_state *state, const char *instructi
     if (!provider) {
         if (manual)
             compact_notice(render, "no provider selected — use /provider");
-        return 0;
+        return COMPACT_NO_PROVIDER;
     }
     if (!session->model || !*session->model) {
         if (manual)
             compact_notice(render, "no model selected — use /model (or /provider)");
-        return 0;
+        return COMPACT_NO_MODEL;
     }
     if (session->n_items == 0) {
         if (manual)
             compact_notice(render, "nothing to compact");
-        return 0;
+        return COMPACT_EMPTY;
     }
 
+    /* Automatic compaction runs inside work that has already reported its status. */
+    if (manual)
+        notify_status(NOTIFY_STATE_WORKING);
     render_set_mode(render, RENDER_IDLE);
     /* Before render_stream_begin() shows the spinner, so it never paints another label first. */
     footer_set_label(render->footer, "compacting", "compacting...");
@@ -844,9 +786,9 @@ static int compact_conversation(struct agent_state *state, const char *instructi
     /* Release the held label. */
     footer_set_label(render->footer, "working", "working...");
 
-    int compacted = result.outcome == COMPACT_COMPLETE;
+    enum compact_outcome outcome = result.outcome;
     /* Manual compaction moves the model past the resumable tail; retract the empty-send offer. */
-    if (compacted && manual)
+    if (outcome == COMPACT_COMPLETE && manual)
         clear_resume_state(state);
     switch (result.outcome) {
     case COMPACT_COMPLETE:
@@ -870,8 +812,52 @@ static int compact_conversation(struct agent_state *state, const char *instructi
     if (result.auto_suspended)
         compact_notice(render, "automatic compaction off after %d failures — /compact retries it",
                        COMPACT_MAX_AUTO_FAILURES);
+    if (error_message && result.error_message)
+        *error_message = xstrdup(result.error_message);
     compact_result_destroy(&result);
-    return compacted;
+    return outcome;
+}
+
+/* Report how foreground work ended and ask for attention. Call after rendering settles; `message`
+ * is borrowed. */
+static void notify_work_end(enum notify_state state, const char *message)
+{
+    notify_status(state);
+    notify_attention(message);
+}
+
+/* An Esc before the request went out leaves the prompt unsent; hand it back to the editor. */
+static void return_unsent_prompt(struct render_ctx *render, struct input *input, const char *line)
+{
+    notify_work_end(NOTIFY_STATE_IDLE, "paused");
+    if (!*line)
+        return;
+    disp_block_separator(&render->disp);
+    ui_note("message not sent — press Enter to send it");
+    disp_sync_external_line(&render->disp);
+    input_set_preseed(input, line);
+}
+
+static void notify_manual_compact_end(enum compact_outcome outcome, const char *error_message)
+{
+    switch (outcome) {
+    case COMPACT_COMPLETE:
+        notify_work_end(NOTIFY_STATE_DONE, "conversation compacted");
+        break;
+    case COMPACT_CANCELLED:
+        notify_work_end(NOTIFY_STATE_IDLE, "compaction cancelled");
+        break;
+    case COMPACT_PROVIDER_ERROR:
+        notify_work_end(NOTIFY_STATE_ERROR, error_message ? error_message : "compaction failed");
+        break;
+    case COMPACT_NO_SUMMARY:
+        notify_work_end(NOTIFY_STATE_ERROR, "compaction produced no summary");
+        break;
+    case COMPACT_NO_PROVIDER:
+    case COMPACT_NO_MODEL:
+    case COMPACT_EMPTY:
+        break; /* refused before any work was reported */
+    }
 }
 
 int agent_compact(struct agent_state *state, const char *instructions, enum compact_reason reason)
@@ -879,10 +865,16 @@ int agent_compact(struct agent_state *state, const char *instructions, enum comp
     /* Clear before the spinner shows: its pause label would report an Esc left from earlier. */
     cancel_clear_requests();
     interrupt_arm();
-    int compacted = compact_conversation(state, instructions, reason);
-    interrupt_disarm();
+    char *error_message = NULL;
+    enum compact_outcome outcome =
+        compact_conversation(state, instructions, reason, &error_message);
     render_finish(state->render);
-    return compacted;
+    if (reason == COMPACT_MANUAL)
+        notify_manual_compact_end(outcome, error_message);
+    /* Only now: the watcher records the focus changes the notification decides on. */
+    interrupt_disarm();
+    free(error_message);
+    return outcome == COMPACT_COMPLETE;
 }
 
 static int repl_loop_on_event(const struct stream_event *event, void *user)
@@ -916,7 +908,7 @@ static struct item repl_loop_tool_call(const struct item *call, enum agent_loop_
 /* Runs under the loop's interrupt watch, so an Esc latched here reaches its next checkpoint. */
 static int repl_loop_compact(enum compact_reason reason, void *user)
 {
-    return compact_conversation(user, NULL, reason);
+    return compact_conversation(user, NULL, reason, NULL) == COMPACT_COMPLETE;
 }
 
 /* Drawn when the run ends rather than as the error streams, so a rejection the loop recovers from
@@ -971,6 +963,38 @@ static int handle_slash_input(struct input *input, struct agent_state *state, co
         state->pending_preseed = NULL;
     }
     return 1;
+}
+
+/* The user turn's items start at `from`; an answer from an earlier turn is not previewed. */
+static void notify_user_turn_end(const struct agent_loop_result *result,
+                                 const struct agent_session *session, size_t from)
+{
+    switch (result->outcome) {
+    case AGENT_LOOP_COMPLETE:
+        notify_work_end(NOTIFY_STATE_DONE, agent_session_last_response(session, from));
+        break;
+    case AGENT_LOOP_MAX_TURNS:
+        notify_work_end(NOTIFY_STATE_BLOCKED, resume_placeholder(AGENT_RESUME_MAX_TURNS));
+        break;
+    case AGENT_LOOP_PROVIDER_ERROR:
+    case AGENT_LOOP_BUDGET:
+        notify_work_end(NOTIFY_STATE_ERROR,
+                        result->error_message ? result->error_message : "stream failed");
+        break;
+    case AGENT_LOOP_PAUSED:
+        notify_work_end(NOTIFY_STATE_IDLE, "paused");
+        break;
+    case AGENT_LOOP_INTERRUPTED:
+        notify_work_end(NOTIFY_STATE_IDLE, "interrupted");
+        break;
+    }
+}
+
+/* Typing at the prompt shows that the user has seen the last result. */
+static void acknowledge_status(void *user)
+{
+    (void)user;
+    notify_acknowledge();
 }
 
 static void set_resume_state(struct agent_state *state, const struct agent_loop_result *result)
@@ -1030,13 +1054,25 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
     render.footer = footer_new("working...");
     footer_attach(render.footer, &render.disp);
     footer_set_label_override(render.footer, pause_label, NULL);
-    render.md = markdown_enabled() ? md_new(md_emit_to_disp, &render.disp, md_cols()) : NULL;
+    render.md = md_stdout_formatted()
+                    ? md_new(md_emit_to_disp, &render.disp, md_cols(), term_width())
+                    : NULL;
     /* Transcript logging is optional; its API is NULL-safe. */
     struct transcript_log *transcript =
         transcript_log_open(session.system_prompt, session.tools, session.n_tools);
     /* Slash handlers borrow this frame. Keep the session log on state because /resume can replace
      * and close it mid-run. */
-    struct agent_state state = {.session = &session,
+    static const struct agent_ops ops = {
+        .new_conversation = agent_new_conversation,
+        .resume_session = agent_resume_session,
+        .compact = agent_compact,
+        .undo = agent_undo,
+        .fork_conversation = agent_fork,
+        .apply_settings = agent_apply_settings,
+        .display_refresh = agent_display_refresh,
+    };
+    struct agent_state state = {.ops = &ops,
+                                .session = &session,
                                 .provider = current_provider,
                                 .transcript = transcript,
                                 .render = &render};
@@ -1066,12 +1102,15 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
     input_set_hint(input, slash_hint_cb, NULL);
     input_set_paste_hook(input, capture_paste, NULL);
     input_set_paste_filter(input, filter_paste, NULL);
+    input_set_first_key_hook(input, acknowledge_status, NULL);
     /* Raw mode clears IEXTEN, so Ctrl-O does not trigger BSD/macOS VDISCARD. */
     input_bind_modal_key(input, INPUT_KEY_CTRL('O'), show_history_cb, &state);
     input_bind_modal_key(input, INPUT_KEY_CTRL('T'), show_transcript_cb, &state);
     /* Capture terminal state before raw input; non-TTY initialization is a no-op. */
     interrupt_init();
-    interrupt_set_fatal_signal_hook(bash_shell_pgids_kill);
+    interrupt_set_fatal_signal_hook(fatal_signal_cleanup);
+    interrupt_set_stop_hooks(notify_status_withdraw, notify_status_reassert);
+    notify_status(NOTIFY_STATE_IDLE);
 
     char prompt_buffer[64];
 
@@ -1136,25 +1175,37 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
             continue;
         }
 
+        notify_status(NOTIFY_STATE_WORKING);
+
+        /* The compaction threshold and the effort sent read model metadata, which a send right
+         * after resuming or switching models can precede. A slash command's wait opens its block
+         * in dispatch; this one opens its own, since an interruption prints straight to the
+         * terminal. */
+        disp_block_separator(&render.disp);
+        if (agent_wait_model_meta(&state, current_provider) != 0) {
+            return_unsent_prompt(&render, input, line);
+            free(line);
+            continue;
+        }
+
         herdr_report(HERDR_WORKING, session_log_resume_hint(state.session_log));
 
         /* Compact before appending the prompt rather than when a user turn ends: only a send
          * proves the conversation continues. A failed pass lets the send proceed. */
         if (compact_due(&session, current_provider, line)) {
             agent_compact(&state, NULL, COMPACT_THRESHOLD);
-            /* An Esc during compaction stops the send as well: nothing launches after it, and
-             * the prompt returns to the editor unsent. A compaction it cut short stays due. */
+            /* An Esc during compaction stops the send as well: nothing launches after it. A
+             * compaction it cut short stays due. */
             if (agent_interrupt_signal() != AGENT_SIGNAL_NONE) {
-                if (*line) {
-                    disp_block_separator(&render.disp);
-                    ui_note("message not sent — press Enter to send it");
-                    disp_sync_external_line(&render.disp);
-                    input_set_preseed(input, line);
-                }
+                return_unsent_prompt(&render, input, line);
                 free(line);
                 continue;
             }
         }
+
+        /* Clear stale editor interrupts before arming first-Esc pause and second-Esc abort. */
+        cancel_clear_requests();
+        interrupt_arm();
 
         int continued = 0;
         /* Boundaries precede fresh prompts. An empty send asks the recorded tail how to
@@ -1179,7 +1230,8 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
         /* A background metadata probe may refine effort before the first request; announce the
          * value that will actually be sent. */
         char *previous_effort = NULL;
-        if (agent_session_resync_effort(&session, current_provider, &previous_effort)) {
+        if (agent_session_resync_effort(&session, current_provider, state.session_log,
+                                        &previous_effort)) {
             disp_block_separator(&render.disp);
             ui_note("effort %s → %s · %s", previous_effort ? previous_effort : "(unset)",
                     session.effort ? session.effort : "(unset)",
@@ -1187,10 +1239,6 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
             disp_sync_external_line(&render.disp);
         }
         free(previous_effort);
-        /* Stage the final pre-request selection; an already-written header is unaffected. */
-        session_log_set_meta(state.session_log, agent_provider_log_name(current_provider),
-                             session.model, session.model_label, session.effort,
-                             config_str("preset"));
         /* Persist the prompt before entering a provider call that may hang or be interrupted. */
         agent_flush_logs(transcript, state.session_log, session.items, session.n_items);
 
@@ -1210,9 +1258,6 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
 
         footer_set_timer(render.footer, user_turn_start_ms);
 
-        /* Clear stale editor interrupts before arming first-Esc pause and second-Esc abort. */
-        cancel_clear_requests();
-        interrupt_arm();
         struct agent_loop_params loop_params = {
             .session = &session,
             .provider = current_provider,
@@ -1232,15 +1277,13 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
                     .task_note = repl_loop_task_note,
                 },
         };
+        size_t user_turn_from = session.n_items;
         struct agent_loop_result loop_result;
         agent_loop_run(&loop_params, &loop_result);
         int user_turn_errored = loop_result.outcome == AGENT_LOOP_PROVIDER_ERROR;
         if (user_turn_errored || loop_result.outcome == AGENT_LOOP_BUDGET)
             render_loop_error(&render, &loop_result);
         set_resume_state(&state, &loop_result);
-        agent_loop_result_destroy(&loop_result);
-        interrupt_disarm();
-        int user_pressed_escape = cancel_pause_requested();
         footer_set_timer(render.footer, 0);
 
         /* Close active rendering before post-turn output can emit terminal control sequences. */
@@ -1256,14 +1299,15 @@ int agent_run(struct provider **provider_io, const struct hax_opts *options,
         session_log_user_turn(state.session_log, user_turn_ms);
 
         if (!user_turn_errored)
-            display_stats_line(&render, current_provider, &session, user_turn_ms);
+            display_stats_line(&render, current_provider, &session, user_turn_ms, 0);
 
-        /* Esc means the user is already present; otherwise notify when the REPL becomes idle,
-         * including errors and max-turn pauses. */
-        if (!user_pressed_escape)
-            notify_attention();
+        notify_user_turn_end(&loop_result, &session, user_turn_from);
+        /* Only now: the watcher records the focus changes notify_user_turn_end() decides on. */
+        interrupt_disarm();
+        agent_loop_result_destroy(&loop_result);
     }
 
+    notify_status(NOTIFY_STATE_CLEAR);
     finalize_tasks(&state);
     herdr_release();
 

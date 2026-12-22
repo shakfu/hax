@@ -45,12 +45,14 @@ struct provider_def {
     const char *metadata_api; /* /models dialect: "openai" (flat list) or "anthropic" (paged);
                                  NULL follows the default wire's family */
     int send_cache_key;       /* prompt_cache_key default (0/1) */
+    /* Responses system prompt placement: "instructions" or "developer"; NULL → instructions. */
+    const char *system_message;
     /* Chat cache-marker default: "auto" plans them from model rates, "on" always sends them,
      * NULL sends none. Messages always sends them; only a configured providers.<id>.cache=off
      * drops them. */
     const char *cache;
     int request_cost;             /* chat: request provider-reported per-response cost */
-    const char *reasoning_format; /* "flat"/"nested"; NULL → flat */
+    const char *reasoning_format; /* "flat"/"nested"/"chat-template"; NULL → flat */
     /* Chat message member that carries prior reasoning back, whichever member it streamed in;
      * NULL reuses the streamed one. providers.<id>.reasoning_roundtrip overrides either way. */
     const char *reasoning_roundtrip;
@@ -143,8 +145,13 @@ int provider_offered(const struct provider_def *def);
 void provider_list_names(FILE *out);
 
 /* Build `def`'s provider — its construct override or the generic data-driven constructor —
- * and apply the shared base config (providers.<id>.sort_models). NULL on failure. */
+ * and apply the shared base config (providers.<id>.sort_models), then start warming metadata for
+ * the model it will serve first. NULL on failure. */
 struct provider *provider_construct(const struct provider_def *def);
+
+/* provider_construct without the metadata warm-up and its background request, for a provider
+ * that will serve no model. */
+struct provider *provider_construct_unwarmed(const struct provider_def *def);
 
 /* Availability for pickers and autoselect: the def's own hook, else immediate availability for
  * a construct override, else the generic data-driven check. `out` need not be initialized. */

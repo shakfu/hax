@@ -84,6 +84,9 @@ notes (see [docs/releasing.md](docs/releasing.md)).
   context nears the window, and recovers a request rejected as too large. A cancel during that
   compaction raises `HaxCancelled` with the prompt unsent. The loop hooks now take
   `enum agent_signal`, so `HAX_ABI_VERSION` is 2 and an extension built against 1 refuses to load.
+- `struct tool_param` gains `item_params` and `n_item_params` from v0.8.0, so a host tool can take an
+  array of objects without `schema_json`. A C or C++ host that initializes the struct by position
+  must add them or name its fields. `HAX_ABI_VERSION` is 4.
 - `make install` installs into `~/.local` instead of `/usr/local`, so it needs no sudo. Set
   `PREFIX` to install elsewhere.
 - The wheel is now installable on a machine other than the one that built it. It previously
@@ -131,6 +134,64 @@ notes (see [docs/releasing.md](docs/releasing.md)).
   See [bindings/python/README.md](bindings/python/README.md).
 - `hax_embed.h` and `AGENTS.md` no longer claim one embedded agent per process; several
   `agent_session`s run under one `hax_init()`, as [docs/embedding.md](docs/embedding.md) says.
+
+## [0.8.0] - 2026-12-22
+
+### Added
+
+- `hax -p` accepts piped input alongside a prompt, as in `gh pr diff 123 | hax -p "any issues?"`.
+- `hax --usage` prints account usage without starting the REPL, for every provider you have
+  credentials for that reports it. Add `--provider` or `--preset` to check just one.
+- `hax --md [FILE]` shows Markdown formatted on a terminal, with long documents in your pager, and
+  passes it through unchanged when piped. `--md=always` formats piped output too.
+- `/effort` works with llama.cpp: it offers the reasoning levels the model supports, and `none` if
+  thinking can be turned off. Levels need a recent `llama-server`. For other servers that control
+  thinking through the chat template, such as SGLang, set `reasoning_format` to `chat-template`.
+- Terminals that support program status (OSC 7501) can show whether hax is working, waiting for
+  you, done, or failed, and mark the tab that needs you. Set `program_status` to `off` to disable.
+
+### Changed
+
+- The `edit` tool can make several changes to a file in one call. Models, GPT especially, finish
+  edits in fewer turns and rely less on Python scripts, so you see diffs instead.
+- Markdown is easier to read: links are less cluttered and clickable in terminals that support it,
+  file links show as `path:line`, long headings and quotes wrap cleanly, and dividers are a short
+  rule.
+- `hax -p` formats its answer as Markdown on a terminal. Piped or redirected output is unchanged.
+- The default system prompt is shorter. It no longer asks for a build and test run after every
+  change, leaving that to the task and your project's guidance, and it steers models away from
+  chaining unrelated shell commands, so each step is easier to follow.
+- The bell rings only if you switched away from the terminal, and is now used by default on all
+  terminals as the notification mechanism. Set `notify` to `bel` to ring every time, or to `osc9`
+  for desktop notifications, now with a preview of the answer.
+- An effort the model doesn't offer becomes the nearest level in the direction it leans (`xhigh`
+  prefers `max` to `high`) and no longer falls to `none`, which turned reasoning off.
+- Resuming a conversation shows it right away instead of pausing to fetch model details. When hax
+  does need to wait for them, it shows a spinner that Esc cancels.
+- The `bash` and `read` tools keep up to 4 KiB of each line instead of 500 bytes, so long paragraphs
+  reach the model whole, including answers from subagents.
+- `hax -p` prints its session id immediately, on its own line below the banner, so a program running
+  hax in the background can pick it up right away.
+- llama.cpp models split into several files show without the `-00001-of-00002` suffix.
+
+### Fixed
+
+- Recent GPT models now cache the system prompt on `codex`, `openai`, and the OpenCode providers, so
+  turns cost less and use less of your subscription limits. For a custom Responses provider in
+  front of OpenAI, set `system_message` to `developer`. Cost estimates for OpenAI models now include
+  the higher price of cache writes.
+- Compaction recovers when a reply fills the context window, as on a local server with a small
+  context, instead of failing with "response incomplete: length".
+- A single Esc cancels a wait such as fetching models, usage, or model details, or a Codex
+  login step. It took two presses, and the first showed nothing.
+- Esc takes effect immediately on a response that has not started streaming, instead of after up
+  to a second, and hax no longer takes up to a second to exit while model details or the model
+  catalog are still being fetched.
+- Shift-Enter inserts a newline in more terminals, such as foot and Rex.
+- Markdown with backslash escapes or stray `*` and `_` characters is no longer garbled. Long links
+  and URLs wrap without odd gaps, and wide tables no longer show stray colons for empty cells.
+- Errors say more: Codex failures in the middle of a reply show the server's message, and `/usage`
+  on `opencode-go` says when the API key has no Go subscription.
 
 ## [0.7.0] - 2026-11-12
 

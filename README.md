@@ -41,21 +41,25 @@ like this.
 ## Install
 
 hax runs on Linux, macOS, FreeBSD, and OpenBSD; on Windows, use it under
-[WSL](https://learn.microsoft.com/en-us/windows/wsl/). The BSDs build from source only.
+[WSL](https://learn.microsoft.com/en-us/windows/wsl/).
 
-With [Homebrew](https://brew.sh) (macOS or Linux):
+The following packages are updated automatically with each stable release:
 
 ```sh
-brew install oleksandrchekhovskyi/hax/hax
+brew install oleksandrchekhovskyi/hax/hax   # macOS and Linux
+yay -S hax                                  # Arch Linux (AUR)
 ```
 
-On Arch Linux, hax is in the [AUR](https://aur.archlinux.org/packages/hax) as `hax`.
+Some distributions also package `hax` independently. Check your package manager for availability
+and version.
 
-Alternatively, prebuilt binaries for Linux (x86_64 and aarch64) and macOS (Apple Silicon) are
-available from the [latest release](https://github.com/OleksandrChekhovskyi/hax/releases/latest):
-unpack the `hax` binary into any directory on your `PATH`. The Linux binaries are fully static,
-and the macOS one needs only libraries that ship with macOS. If macOS refuses to run a binary
-downloaded through a browser, clear its quarantine flag with `xattr -d com.apple.quarantine hax`.
+### Prebuilt binaries
+
+Prebuilt binaries for Linux (x86_64 and aarch64) and macOS (Apple Silicon) are available from the
+[latest release](https://github.com/OleksandrChekhovskyi/hax/releases/latest): unpack the `hax`
+binary into any directory on your `PATH`. The Linux binaries are fully static, and the macOS one
+needs only libraries that ship with macOS. If macOS refuses to run a binary downloaded through a
+browser, clear its quarantine flag with `xattr -d com.apple.quarantine hax`.
 
 ### From source
 
@@ -67,17 +71,27 @@ git clone https://github.com/OleksandrChekhovskyi/hax.git
 cd hax
 scripts/install_deps.sh   # Debian/Ubuntu, Fedora, Arch, openSUSE, Alpine, macOS, FreeBSD, OpenBSD
 make                      # the binary is now at ./build/hax
-make install              # optional; installs into ~/.local (PREFIX=... to override)
 ```
 
 `scripts/install_deps.sh` installs the build dependencies — a C compiler, `libcurl`,
 `jansson`, `meson`, `ninja`, and `pkg-config` — plus `fzf`, which hax uses for `@file`
 completion when available. On other platforms, install those packages by hand and run `make`.
 
-For hacking on hax, `make symlink` links the freshly built binary into `~/.local/bin` so it
-stays on `PATH` across rebuilds. `make tests` additionally needs `tmux`, which drives the
-interactive scenarios (`scripts/install_deps.sh tests` installs it), and `make lint` needs
-`clang-format` and `clang-tidy` (`scripts/install_deps.sh lint` installs them).
+To install, build the optimized release configuration, which goes in `build-release`:
+
+```sh
+BUILD_DIR=build-release make install                     # under ~/.local
+PREFIX=/usr/local BUILD_DIR=build-release make install   # or elsewhere; may prompt for sudo
+```
+
+The build directory remembers its prefix, so later installs from it go to the same place.
+`BUILD_DIR=build-release make uninstall` removes what the last install from that directory put in
+place; under `/usr/local`, run it with `sudo`. For other install options, configure the build
+directory with `meson configure`.
+
+To run the latest source, `make symlink` links the built binary into `~/.local/bin`, so each
+`git pull && make` updates the `hax` on your `PATH`. To work on hax itself, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 The examples below use `hax` as if it is on `PATH`; after a plain build, use `./build/hax`.
 
@@ -107,6 +121,7 @@ hax                         # interactive REPL
 hax "fix the tests"         # interactive REPL, starting with this prompt
 hax -p "list TODOs"         # run one prompt and print the final answer
 printf "explain x" | hax -p # read the prompt from stdin
+git diff | hax -p "review"  # ask about piped input
 hax -c                      # continue the latest session for this directory
 hax --resume                # pick a past session for this directory
 hax --resume=ID -p "next"   # resume a specific session in one-shot mode

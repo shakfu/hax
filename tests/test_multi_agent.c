@@ -19,6 +19,7 @@
 #include "config.h"
 #include "harness.h"
 #include "hax_embed.h"
+#include "item.h"
 #include "provider.h"
 #include "system/cancel.h"
 #include "system/clock.h"

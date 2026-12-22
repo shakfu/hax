@@ -12,9 +12,8 @@ jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    # --init gives container jobs a reaping PID 1: the task tests assert that
-    # killed orphans disappear, but GitHub runs steps beside a pause process
-    # that never reaps, so the zombies would outlive the assertions.
+    # --init gives container jobs a PID 1 that reaps: the task tests assert
+    # that killed orphans disappear, and GitHub's pause process never reaps.
     container:
       image: ${{ matrix.container }}
       options: --init
@@ -22,14 +21,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `lint` runs where the toolchain pins the range .clang-tidy promises
-        # to stay clean for ("Debian stable's LLVM through current"): Debian
-        # stable is the old end, Arch the new end, and macOS covers Homebrew's
-        # LLVM. Alpine's musl LLVM adds a fourth variant with no coverage
-        # benefit, so it does not lint.
+        # `lint` covers the LLVM range .clang-tidy stays clean for: Debian stable (oldest),
+        # Arch (newest), and Homebrew. Alpine's musl LLVM adds no coverage. Debian stable
+        # lacks ruff and ty, so only Arch and macOS check Python.
         include:
           - name: ubuntu
             os: ubuntu-26.04
+            install: true
           - name: ubuntu-asan
             os: ubuntu-26.04
             build_dir: build-asan
@@ -46,30 +44,46 @@ jobs:
             os: ubuntu-latest
             container: archlinux:latest
             lint: true
+          # The other jobs build the development presets' shared library; this one keeps the
+          # static link that releases ship, on musl like the Linux release.
           - name: alpine
             os: ubuntu-latest
             container: alpine:latest
+            build_dir: build-release
+            install: true
           - name: macos
             os: macos-latest
             lint: true
+            install: true
     env:
       BUILD_DIR: ${{ matrix.build_dir || 'build' }}
-      # Marks the job's system as disposable: install_deps.sh may sync-and-upgrade
-      # it wholesale. True only for the container entries, never for runner hosts.
+      # Lets install_deps.sh upgrade the whole system: containers only, never runner hosts.
       HAX_DEPS_UPGRADE: ${{ matrix.container && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
       - name: Install dependencies
         run: scripts/install_deps.sh ci ${{ matrix.lint && 'lint' || '' }}
-      - name: Build and test
-        run: make tests
+      # V=1 keeps every runner's full output, since CI logs are read after the fact.
+      - name: Build
+        run: make V=1
+      - name: Test
+        run: make tests V=1
       - name: Lint
         if: ${{ matrix.lint }}
-        run: make lint
+        run: make lint V=1
+      # An installed hax must run without the build directory, finding a shared build's library
+      # where it was installed; moving the build directory away exposes any path into it.
+      - name: Install
+        if: ${{ matrix.install }}
+        run: |
+          meson configure "$BUILD_DIR" --prefix="$PWD/prefix"
+          make install V=1
+          mv "$BUILD_DIR" moved-build
+          prefix/bin/hax --version
 
-  # GitHub has no BSD runners, so these boot a QEMU guest on a Linux runner and
-  # take longer than the container jobs above. They cannot join that matrix: the
-  # whole body has to run inside the VM, which the `cpa.sh` shell arranges.
+  # GitHub has no BSD runners: these run each step inside a QEMU guest through
+  # the `cpa.sh` shell, so they cannot join the matrix above. Versions are
+  # pinned; see "Version pins" in docs/releasing.md.
   bsd:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -83,18 +97,27 @@ jobs:
             version: '15.1'
           - name: openbsd
             operating_system: openbsd
-            version: '7.9'
+            version: '8.0'
     defaults:
       run:
         shell: cpa.sh {0}
     steps:
       - uses: actions/checkout@v7
       - name: Start VM
-        uses: cross-platform-actions/action@v1.4.0
+        uses: cross-platform-actions/action@v1.8.0
         with:
           operating_system: ${{ matrix.operating_system }}
           version: ${{ matrix.version }}
       - name: Install dependencies
         run: scripts/install_deps.sh ci
-      - name: Build and test
-        run: make tests
+      - name: Build
+        run: make V=1
+      - name: Test
+        run: make tests V=1
+      # As in the jobs above, under BSD make and each system's own loader.
+      - name: Install
+        run: |
+          meson configure build --prefix="$PWD/prefix"
+          make install V=1
+          mv build moved-build
+          prefix/bin/hax --version

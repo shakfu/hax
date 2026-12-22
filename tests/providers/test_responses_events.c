@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "harness.h"
+#include "item.h"
 #include "provider.h"
 #include "providers/responses_events.h"
 
@@ -386,6 +387,22 @@ static void test_stream_error_event(void)
     fixture_free(&fixture);
 }
 
+static void test_stream_error_event_nested(void)
+{
+    struct event_fixture fixture;
+    fixture_init(&fixture);
+    responses_events_feed(&fixture.parser, "{\"type\":\"error\",\"sequence_number\":3,\"error\":{"
+                                           "\"message\":\"Our servers are currently overloaded.\","
+                                           "\"type\":\"service_unavailable_error\",\"param\":null,"
+                                           "\"code\":\"server_is_overloaded\"}}");
+    EXPECT(fixture.capture.count == 1);
+    EXPECT(fixture.capture.events[0].kind == EV_ERROR);
+    EXPECT_STR_EQ(fixture.capture.events[0].message, "Our servers are currently overloaded.");
+    EXPECT_STR_EQ(fixture.capture.events[0].detail, "Our servers are currently overloaded.");
+    EXPECT_STR_EQ(fixture.capture.events[0].code, "server_is_overloaded");
+    fixture_free(&fixture);
+}
+
 static void test_stream_error_falls_back_to_code(void)
 {
     struct event_fixture fixture;
@@ -745,6 +762,7 @@ static void test_usage_default_unknown(void)
     EXPECT(fixture.capture.events[0].usage.input_tokens == -1);
     EXPECT(fixture.capture.events[0].usage.output_tokens == -1);
     EXPECT(fixture.capture.events[0].usage.cached_tokens == -1);
+    EXPECT(fixture.capture.events[0].usage.cache_write_tokens == -1);
     fixture_free(&fixture);
 }
 
@@ -754,11 +772,16 @@ static void test_completed_usage(void)
     fixture_init(&fixture);
     responses_events_feed(&fixture.parser, "{\"type\":\"response.completed\",\"response\":{"
                                            "\"usage\":{\"input_tokens\":2048,\"output_tokens\":128,"
-                                           "\"input_tokens_details\":{\"cached_tokens\":1024}}}}");
+                                           "\"input_tokens_details\":{\"cached_tokens\":1024,"
+                                           "\"cache_write_tokens\":512,"
+                                           "\"cache_write_tokens_details\":"
+                                           "{\"ttl_30m_tokens\":512,\"ttl_12h_tokens\":0}}}}}");
     EXPECT(fixture.capture.events[0].kind == EV_DONE);
     EXPECT(fixture.capture.events[0].usage.input_tokens == 2048);
     EXPECT(fixture.capture.events[0].usage.output_tokens == 128);
     EXPECT(fixture.capture.events[0].usage.cached_tokens == 1024);
+    EXPECT(fixture.capture.events[0].usage.cache_write_tokens == 512);
+    EXPECT(fixture.capture.events[0].usage.cache_write_1h_tokens == -1);
     fixture_free(&fixture);
 }
 
@@ -814,6 +837,7 @@ int main(void)
     test_failed_reports_server_error();
     test_failed_without_message_uses_fallback();
     test_stream_error_event();
+    test_stream_error_event_nested();
     test_stream_error_falls_back_to_code();
     test_duplicate_completion_ignored();
     test_failure_after_completion_ignored();

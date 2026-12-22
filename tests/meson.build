@@ -1,10 +1,13 @@
 # Fixtures shared across tests, each a header with its implementation beside it.
-test_support = static_library('test_support',
+test_support = library('test_support',
     'harness.c',
+    'late_writer.c',
     'loopback.c',
     'output.c',
+    'probe_fixture.c',
     'tools/bash_fixtures.c',
     dependencies: [hax_dep],
+    override_options: environ_lib_options,
 )
 test_support_dep = declare_dependency(link_with: test_support, dependencies: [hax_dep])
 
@@ -41,6 +44,7 @@ test_sources = [
     'test_file_mention.c',
     'test_hax_embed.c',
     'test_history.c',
+    'test_item.c',
     'test_model_meta.c',
     'test_model_sort.c',
     'test_multi_agent.c',
@@ -64,6 +68,7 @@ test_sources = [
     'commands/test_login.c',
     'commands/test_session_cmd.c',
     'commands/test_tasks.c',
+    'commands/test_usage.c',
 
     'providers/test_anthropic_body.c',
     'providers/test_anthropic_events.c',
@@ -86,6 +91,8 @@ test_sources = [
     'providers/test_responses_body.c',
     'providers/test_responses_events.c',
     'providers/test_stream_retry.c',
+    'providers/test_usage_fetch.c',
+    'providers/test_usage_render.c',
     'providers/test_wire.c',
 
     'render/test_ctrl_strip.c',
@@ -93,9 +100,12 @@ test_sources = [
     'render/test_disp.c',
     'render/test_footer.c',
     'render/test_markdown.c',
+    'render/test_markdown_link.c',
     'render/test_markdown_scan.c',
     'render/test_markdown_table.c',
     'render/test_markdown_wrap.c',
+    'render/test_md_print.c',
+    'render/test_progress.c',
     'render/test_render_ctx.c',
     'render/test_spinner.c',
     'render/test_tool_render.c',
@@ -122,6 +132,9 @@ test_sources = [
     'terminal/test_input_core.c',
     'terminal/test_interrupt.c',
     'terminal/test_live_region.c',
+    'terminal/test_notify.c',
+    'terminal/test_pager.c',
+    'terminal/test_picker.c',
     'terminal/test_picker_core.c',
     'terminal/test_sgr.c',
     'terminal/test_theme.c',
@@ -172,6 +185,7 @@ fs = import('fs')
 test_env = environment()
 test_env.prepend('TSAN_OPTIONS', 'atexit_sleep_ms=0', separator: ':')
 
+test_objects = []
 foreach src : test_sources
     stem = fs.stem(src).substring(5)  # drop the leading 'test_'
     parent = fs.parent(src)
@@ -181,6 +195,7 @@ foreach src : test_sources
         dependencies: [test_support_dep],
     )
     test(name, exe, env: test_env)
+    test_objects += exe.extract_all_objects(recursive: false)
 endforeach
 
 # A C++ translation unit over the headers an embedder includes, linked against hax's C objects.
@@ -194,23 +209,38 @@ if have_cpp
     test('cxx_headers', cxx_headers, env: test_env)
 endif
 
+# Fails the build when a test redefines a library symbol instead of using a seam.
+custom_target('symbol_overrides',
+    input: [test_support.extract_all_objects(recursive: false), test_objects],
+    output: 'symbol_overrides.stamp',
+    command: [python, files('check_symbol_overrides.py'), '@OUTPUT@', hax_lib, '@INPUT@'],
+    build_by_default: true,
+)
+
 # End-to-end scenarios: Python scripts under e2e/, one per user-facing area, driving the built
 # binary through the mock provider (see e2e/harness.py). Names mirror the C tests:
 # e2e/test_oneshot.py registers as e2e/oneshot, so `meson test 'e2e/*'` selects the group.
 e2e_scenarios = [
     'acp',
+    'md',
     'oneshot',
     'repl_compact',
     'repl_complete',
     'repl_herdr',
     'repl_initial_prompt',
+    'repl_effort',
     'repl_interrupt',
+    'repl_markdown',
+    'repl_metadata',
+    'repl_notify',
     'repl_resize',
+    'repl_resume',
     'repl_smoke',
     'repl_status',
     'repl_status_label',
     'repl_status_tools',
     'subagent',
+    'usage',
 ]
 
 e2e_env = environment({'HAX_BIN': hax_exe.full_path()})
@@ -312,3 +342,6 @@ if get_option('embed') and have_binding
         timeout: 120,
     )
 endif
+
+# The build, test, and lint driver behind the Makefile.
+test('scripts/check', python, args: [files('scripts/test_check.py')])

@@ -71,7 +71,7 @@ struct hax_abi {
 /* Borrowed; static storage. */
 const struct hax_abi *hax_abi(void);
 
-#define HAX_ABI_VERSION 3u
+#define HAX_ABI_VERSION 4u
 
 #ifdef __cplusplus
 }

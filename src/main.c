@@ -10,30 +10,36 @@
 #include "config.h"
 #include "diag.h"
 #include "hax_embed.h"
+#include "md_cli.h"
 #include "oneshot.h"
 #include "provider.h"
 #include "select.h"
 #include "session.h"
 #include "session_prune.h"
 #include "subagent.h"
+#include "commands/usage.h"
 #include "providers/registry.h"
 #include "terminal/theme.h"
+
+static const struct provider_def *find_provider_def(const char *name)
+{
+    const struct provider_def *def = provider_find(name);
+    if (!def) {
+        fprintf(stderr, "hax: unknown provider '%s' (supported: ", name);
+        provider_list_names(stderr);
+        fprintf(stderr, ")\n");
+    }
+    return def;
+}
 
 static struct provider *select_initial_provider(int one_shot, int *autoselected)
 {
     const char *name = config_str("provider");
     if (name && *name) {
         int restored = strcmp(config_source("provider"), "conversation") == 0;
-        const struct provider_def *def = provider_find(name);
-        struct provider *provider = NULL;
+        const struct provider_def *def = find_provider_def(name);
+        struct provider *provider = def ? provider_construct(def) : NULL;
 
-        if (!def) {
-            fprintf(stderr, "hax: unknown provider '%s' (supported: ", name);
-            provider_list_names(stderr);
-            fprintf(stderr, ")\n");
-        } else {
-            provider = provider_construct(def);
-        }
         if (!provider && restored)
             hax_warn("'%s' is what this session was using — pass --provider/--model to "
                      "continue it elsewhere",
@@ -142,6 +148,22 @@ static int apply_run_selection(const struct cli_options *options)
     return 0;
 }
 
+static int report_usage(const struct cli_options *options)
+{
+    /* Without a named provider the report covers all of them, so saved stances stay unapplied. */
+    if (!options->selection.provider && !options->selection.preset)
+        return usage_cli_run(NULL);
+
+    if (apply_run_selection(options) != 0)
+        return 1;
+    theme_init();
+    const char *name = config_str("provider");
+    if (!name || !*name) /* a preset without a provider, and none saved */
+        return usage_cli_run(NULL);
+    const struct provider_def *def = find_provider_def(name);
+    return def ? usage_cli_run(def) : 1;
+}
+
 int main(int argc, char **argv)
 {
     /* main() owns the process, so it takes every ownership hax_init() offers. An embedder passes
@@ -165,9 +187,17 @@ int main(int argc, char **argv)
         result = 0;
         goto cleanup_config;
     }
-    if (parse_result == CLI_PARSE_ERROR || subagent_admit() != 0)
+    if (parse_result == CLI_PARSE_ERROR)
         goto cleanup_config;
-    if (cli_read_prompt(&options, argc, argv, stdin, isatty(fileno(stdin)), &prompt) != 0)
+    if (options.md != CLI_MD_OFF) {
+        result = md_cli_run(options.md_path, options.md == CLI_MD_ALWAYS);
+        goto cleanup_config;
+    }
+    /* A usage report spawns nothing, so the subagent limits do not apply. */
+    if (!options.usage && subagent_admit() != 0)
+        goto cleanup_config;
+    if (cli_read_prompt(&options, argc, argv, STDIN_FILENO, isatty(STDIN_FILENO),
+                        CLI_INPUT_GRACE_MS, &prompt) != 0)
         goto cleanup_config;
 
     enum cli_session_result session_result = cli_resolve_session(&options, &resume_path);
@@ -183,6 +213,11 @@ int main(int argc, char **argv)
     if (resume_path &&
         restore_resumed_selection(resume_path, options.one_shot, restore_preset) != 0)
         goto cleanup_config;
+
+    if (options.usage) {
+        result = report_usage(&options);
+        goto cleanup_config;
+    }
 
     if (apply_run_selection(&options) != 0)
         goto cleanup_config;

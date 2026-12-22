@@ -96,8 +96,9 @@ as_root apk add --no-cache -q \
     git cmake jansson-static mbedtls-dev mbedtls-static zlib-dev zlib-static
 printf '%s\n' 'deps OK'
 
-CURL_VERSION=8.23.0
-CURL_SHA256=e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49
+# Pinned; see "Version pins" in docs/releasing.md.
+CURL_VERSION=8.24.0
+CURL_SHA256=879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4
 
 # Alpine's libcurl links OpenSSL and every optional protocol library, quadrupling the binary,
 # so libcurl builds from a pinned release with only what hax uses: HTTP(S) over mbedTLS, gzip,
@@ -149,7 +150,7 @@ wipe=
 PKG_CONFIG_PATH=$deps/prefix/lib/pkgconfig meson setup $wipe "$BUILD_DIR" --buildtype=release \
     -Dprefer_static=true -Dc_link_args='-static -Wl,-z,pack-relative-relocs -Wl,--gc-sections'
 
-scripts/check.sh test
+scripts/check.py test
 
 bin=$BUILD_DIR/hax
 if readelf --program-headers "$bin" | grep -q INTERP ||

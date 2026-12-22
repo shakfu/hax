@@ -9,7 +9,8 @@ import harness
 
 # Each call writes its arguments, one per line, to its own file, published by rename.
 FAKE_HERDR = """#!/bin/sh
-/usr/bin/printf '%s\\n' "$@" > "$RECORD_DIR/tmp.$$" && /bin/mv "$RECORD_DIR/tmp.$$" "$RECORD_DIR/rec.$$"
+/usr/bin/printf '%s\\n' "$@" > "$RECORD_DIR/tmp.$$" &&
+    /bin/mv "$RECORD_DIR/tmp.$$" "$RECORD_DIR/rec.$$"
 """
 
 
@@ -45,7 +46,7 @@ def without_seq(argv: list[str]) -> list[str]:
     return argv[:at] + argv[at + 2 :]
 
 
-def test_reports_turn_lifecycle():
+def test_reports_turn_lifecycle() -> None:
     directory = harness.scratch_dir()
     term = harness.Terminal(
         """

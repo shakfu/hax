@@ -23,6 +23,7 @@
 #include "compact.h"
 #include "config.h"
 #include "diag.h"
+#include "item.h"
 #include "model_meta.h"
 #include "provider.h"
 #include "session.h"
@@ -573,7 +574,7 @@ static struct acp_session *session_open(struct acp_server *server, const char *c
 
     struct acp_session *session = xcalloc(1, sizeof(*session));
     session->cwd = xstrdup(cwd);
-    model_meta_wait(provider);
+    model_meta_wait(provider, NULL, NULL);
     agent_session_init(&session->agent, provider, server->options);
     if (!session->agent.model || !*session->agent.model) {
         *error =
@@ -1012,7 +1013,7 @@ static int run_prompt(struct acp_server *server, struct acp_session *session, co
     }
 
     agent_session_add_user(agent, text);
-    agent_session_resync_effort(agent, provider, NULL);
+    agent_session_resync_effort(agent, provider, session->session_log, NULL);
     session_log_set_meta(session->session_log, agent_provider_log_name(provider), agent->model,
                          agent->model_label, agent->effort, config_str("preset"));
     agent_flush_logs(session->transcript, session->session_log, agent->items, agent->n_items);

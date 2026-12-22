@@ -2,7 +2,7 @@
 #ifndef HAX_AGENT_TOOL_H
 #define HAX_AGENT_TOOL_H
 
-#include "provider.h"
+#include "item.h"
 #include "tool.h"
 
 #ifdef __cplusplus

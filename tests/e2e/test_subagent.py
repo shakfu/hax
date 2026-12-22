@@ -8,7 +8,9 @@ import shlex
 import harness
 
 
-def run_root(child_script: str, children: list[str], extra_env: dict[str, str]):
+def run_root(
+    child_script: str, children: list[str], extra_env: dict[str, str]
+) -> tuple[harness.Result, str]:
     """Run a root whose one bash call starts each child in turn, logging to out.txt."""
     home, workdir = harness.make_home()
     (workdir / "child.txt").write_text(child_script)
@@ -32,7 +34,7 @@ def run_root(child_script: str, children: list[str], extra_env: dict[str, str]):
     return result, out.read_text() if out.exists() else ""
 
 
-def test_agent_limit_spans_children():
+def test_agent_limit_spans_children() -> None:
     """With max_agents 1, the first child runs and the second is refused."""
     result, log = run_root(
         "text child answer\nend-turn\n",
@@ -48,7 +50,7 @@ def test_agent_limit_spans_children():
     )
 
 
-def test_token_budget_ends_child_with_final_answer():
+def test_token_budget_ends_child_with_final_answer() -> None:
     """A child that spends the token budget gets one tool-free turn to answer, then stops; later
     children are refused."""
     child = """\

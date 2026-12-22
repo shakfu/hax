@@ -35,6 +35,9 @@ struct picker_opts {
  * duration of the call. */
 long picker_run(const struct picker_opts *options);
 
+/* Route picker_run to `run` instead of the terminal; NULL restores the terminal picker. */
+void picker_set_runner(long (*run)(const struct picker_opts *options));
+
 #ifdef __cplusplus
 }
 #endif

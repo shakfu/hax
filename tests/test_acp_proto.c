@@ -7,6 +7,7 @@
 #include "agent_core.h"
 #include "agent_loop.h"
 #include "harness.h"
+#include "item.h"
 #include "provider.h"
 #include "transport/api_error.h"
 

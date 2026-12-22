@@ -61,8 +61,7 @@ static void availability_worker(struct bg_job *job, void *arg)
     free(ctx);
 }
 
-/* When unavailable and `reason` is non-NULL, `*reason` receives an owned explanation. */
-static int def_available(const struct provider_def *def, char **reason)
+int provider_available(const struct provider_def *def, char **reason)
 {
     struct provider_availability probe;
     provider_prepare_availability(def, &probe);
@@ -122,7 +121,7 @@ struct provider *provider_autoselect(void)
 {
     /* Avoid parallel probe setup when the inexpensive default succeeds. */
     const struct provider_def *default_def = provider_default();
-    if (default_def && def_available(default_def, NULL)) {
+    if (default_def && provider_available(default_def, NULL)) {
         struct provider *provider = provider_construct(default_def);
         if (provider) {
             /* Expose the inferred provider to later selectors without persisting it. */
@@ -414,27 +413,25 @@ static struct model_pick_result choose_model(struct agent_state *state, struct p
         result.status = PICK_MADE;
         result.model = xstrdup(models[0].id);
         model_meta_store(provider, &models[0]);
-        model_info_free(models, model_count);
-        return result;
+    } else {
+        result = pick_model_from_list(provider, models, model_count, current_model);
     }
-
-    result = pick_model_from_list(provider, models, model_count, current_model);
     model_info_free(models, model_count);
+    /* A listing entry may lack what only a probe learns, such as effort levels; start it now so
+     * the effort picker that follows can wait for it. */
+    if (result.model)
+        model_meta_refresh(provider, result.model);
     return result;
 }
 
 /* Resolve the levels `model` offers. The ladder may come from the catalog or a model probe, and
- * either still in flight would leave the provider's unverified levels, so wait for both; usually a
- * no-op after a model pick. Returns -1 when the wait is interrupted. */
+ * either still in flight would leave the provider's unverified levels, so wait for both. Returns
+ * -1 when the wait is interrupted. */
 static int load_effort_levels(struct agent_state *state, struct provider *provider,
                               const char *model, struct effort_set *levels)
 {
-    struct busy *busy = busy_begin("fetching model metadata...");
-    model_meta_wait_ms(provider, MODEL_META_WAIT_MS, busy_tick, NULL);
-    if (busy_end(busy)) {
-        disp_sync_external_line(&state->render->disp);
+    if (agent_wait_model_meta(state, provider) != 0)
         return -1;
-    }
     model_meta_efforts(provider, model, levels);
     return 0;
 }
@@ -452,10 +449,12 @@ static void note_no_effort_levels(struct agent_state *state, struct provider *pr
     disp_sync_external_line(&state->render->disp);
 }
 
-/* Offer only effort levels accepted by `model`. A NULL value means provider default. */
+/* Offer only effort levels accepted by `model`. A NULL value means provider default. The picker
+ * that ends /model and /provider (`requested` zero) skips a model that can only turn reasoning
+ * off, keeping a current effort the model still offers. */
 static struct value_pick_result choose_effort(struct agent_state *state, struct provider *provider,
                                               const char *model, const char *current_effort,
-                                              int announce_unavailable)
+                                              int requested)
 {
     struct value_pick_result result = {.status = PICK_NONE};
     struct effort_set levels;
@@ -463,9 +462,11 @@ static struct value_pick_result choose_effort(struct agent_state *state, struct 
         result.status = PICK_CANCELLED;
         return result;
     }
-    if (levels.count == 0) {
-        if (announce_unavailable)
+    if (levels.count == 0 || (!requested && !effort_set_graded(&levels))) {
+        if (requested)
             note_no_effort_levels(state, provider, model);
+        if (current_effort && effort_set_has(&levels, current_effort))
+            result.value = xstrdup(current_effort);
         return result;
     }
 
@@ -579,7 +580,7 @@ static void commit_selection(struct agent_state *state, struct provider *provide
         config_set_override("model", model);
     if (effort)
         config_set_override("effort", effort);
-    agent_apply_settings(state, provider, announce);
+    state->ops->apply_settings(state, provider, announce);
     provider->model_discovered = model_discovered;
     persist_selection(state, provider_id, model, effort, model_discovered);
 }
@@ -812,7 +813,7 @@ static struct provider_pick_result choose_provider_def(const char *current_provi
 static int recheck_available(struct agent_state *state, const struct provider_def *def)
 {
     char *unavailable_reason = NULL;
-    int available = def_available(def, &unavailable_reason);
+    int available = provider_available(def, &unavailable_reason);
     if (!available) {
         ui_note("%s is unavailable — %s", provider_display_name(def),
                 unavailable_reason ? unavailable_reason : "unavailable");
@@ -1062,7 +1063,7 @@ int select_preset(struct agent_state *state, const char *name, int announce)
     }
 
     config_snapshot_free(snapshot);
-    agent_apply_settings(state, candidate, announce ? APPLY_BANNER_WHEN_EMPTY : APPLY_SILENT);
+    state->ops->apply_settings(state, candidate, announce ? APPLY_BANNER_WHEN_EMPTY : APPLY_SILENT);
 
     /* Persist the name only after application succeeds, keeping its definition authoritative. */
     if (config_persist_state("preset", name) != 0) {
@@ -1359,7 +1360,7 @@ void select_restore_session(struct agent_state *state, const char *provider_id, 
         return;
     }
     config_snapshot_free(snapshot);
-    agent_apply_settings(state, candidate, APPLY_BANNER_WHEN_EMPTY);
+    state->ops->apply_settings(state, candidate, APPLY_BANNER_WHEN_EMPTY);
     free(current_id);
 }
 
@@ -1452,7 +1453,7 @@ static void commit_setting(struct agent_state *state, const struct config_settin
                            const char *value)
 {
     config_set_override(setting->key, value);
-    agent_display_refresh(state);
+    state->ops->display_refresh(state);
     state->session->compact_failures = 0;
     note_current_setting(state, setting);
 }

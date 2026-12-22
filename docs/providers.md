@@ -204,6 +204,10 @@ hax reads the context size the server is running with, so no `context_limit` is 
 `llama-server` can choose a small one, for example to fit device memory; if it is too small for an
 agent session, restart the server with a larger `-c` / `--ctx-size`.
 
+`/effort` offers the reasoning levels the model supports, and `none` when it can turn thinking off;
+levels need a recent `llama-server`. The default leaves thinking to the server's `--reasoning` and
+`--reasoning-effort` options.
+
 ## Ollama
 
 `ollama` connects to a local Ollama server, by default at `http://127.0.0.1:11434/v1`:
@@ -293,13 +297,17 @@ Advanced fields depend on the protocol:
 | `api` | Advanced fields |
 | --- | --- |
 | `openai-completions` | `reasoning_format`, `reasoning_roundtrip`, `reasoning_required`, `send_cache_key`, `request_cost`, `cache`, `cache_ttl` |
-| `openai-responses` | `send_cache_key` |
+| `openai-responses` | `send_cache_key`, `system_message` |
 | `anthropic-messages` | `max_tokens`, `thinking_mode`, `thinking_budget`, `cache`, `cache_ttl`, `version` |
 
 Their values and defaults are listed under Provider settings in
 [configuration.md](./configuration.md#provider-settings). Leave them unset unless the endpoint
 documents a need; selecting a provider warns about block members hax does not recognize or that its
 `api` does not use.
+
+Set `system_message` to `developer` for a proxy in front of OpenAI models: it sends the system
+prompt in a form recent GPT models can cache, as `codex`, `openai`, and the OpenCode providers do.
+Leave it at `instructions` for other servers, some of which ignore the `developer` form.
 
 Reasoning replay needs no setup: hax returns a model's reasoning in the field the server streamed it
 in. Set `reasoning_roundtrip` to a field name only for a server that reads reasoning from a
@@ -330,6 +338,8 @@ hax
 `openai-compatible` requires `HAX_OPENAI_BASE_URL` and sends Chat Completions requests; set
 `HAX_OPENAI_API=responses` for a Responses endpoint. Set `HAX_OPENAI_REASONING_FORMAT=nested` only
 when the server expects `reasoning: {"effort": ...}` instead of a flat `reasoning_effort` field.
+Set it to `chat-template` for a server, such as SGLang, that switches thinking through the model's
+chat template.
 
 `anthropic-compatible` requires `HAX_ANTHROPIC_BASE_URL` and sends Messages requests. It gets the
 first-party thinking and prompt-cache defaults, except that a model the catalog does not list falls
